@@ -259,11 +259,11 @@ This task glues Tasks 3–7 together for one group. No new code, just a validati
 - Create: `/home/a/a270088/PYTHON/aimip-data/scripts/poc_end_to_end.py`
 - Create: `/home/a/a270088/PYTHON/aimip-data/tests/test_end_to_end.py`
 
-- [ ] `poc_end_to_end.py`: scans the mirror, picks the cBottle-1-3/aimip/r1i1p1f1/Amon/gn group, builds the icechunk store at `/tmp/aimip_poc/catalog/...`, emits a tiny YAML tree at `/tmp/aimip_poc/catalog/CMIP6/...`, opens via `intake.open_catalog(...)['CMIP6']['AIMIP']['NVIDIA']['cBottle-1-3']['aimip']['r1i1p1f1']['Amon']['gn'].to_dask()`, prints the `xr.Dataset.__repr__` and one variable's `.values[0,0]` for visual sanity check
-- [ ] write `test_end_to_end.py` that runs the same flow inside `pytest`'s `tmp_path` and asserts: dataset opens cleanly; variable list matches expected; one numeric value matches a direct `xr.open_dataset(local_nc)` read of the underlying file
-- [ ] run `mamba run -n aimip-virt python scripts/poc_end_to_end.py` and visually confirm
-- [ ] run `pytest tests/test_end_to_end.py -q` — must pass before Task 9
-- [ ] ⚠️ if anything here fails, **stop and fix** before scaling — the same path is used by all 255 stores
+- [x] `poc_end_to_end.py`: scans the mirror, picks NVIDIA/cBottle-1-3/aimip/**r1i1p4f1**/Amon/gn (NVIDIA uses physics variants, hence `r1i1p4f1` not `r1i1p1f1` as originally written), builds both formats via `build_one_store`, emits a single-leaf YAML tree, opens via `intake.open_catalog(...)['AIMIP']['NVIDIA']...['Amon']['gn']` AND `['gn_icechunk']`, prints both Dataset reprs, asserts all three read paths (raw NetCDF, kerchunk JSON, icechunk) agree on one numeric value. Exposes `run_poc(root) -> PocResult` so the test exercises the same code path.
+- [x] write `test_end_to_end.py` reusing `run_poc` via `sys.path` injection; asserts both formats produced, catalog tree files exist, both leaves' Datasets contain expected variables + provenance attrs, all three read paths agree.
+- [x] run `mamba run -n aimip-virt python scripts/poc_end_to_end.py` — passed visually. Output: `clivi[0,0] = 0.03486139699816704` from raw NetCDF, kerchunk JSON, and icechunk all match. Both Datasets show 20 data_vars, full provenance attrs, dimensions `(time: 555, i: 49152, plev: 8, bnds: 2)`.
+- [x] run `pytest tests/test_end_to_end.py --runslow -q` — passed (1/1 in ~20 s).
+- [x] ⚠️ decision gate: **nothing failed; the per-store pipeline works end-to-end.** Safe to scale to all 239 stores via Task 9.
 
 ### Task 9: Batch driver for the AI catalog (`aimip_catalog.cli`)
 
