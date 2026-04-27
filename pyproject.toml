@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aimip_catalog"
+version = "0.1.0.dev0"
+description = "VirtualiZarr + icechunk + classic-Intake catalog of the AIMIP S3 archive"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "AIMIP catalog contributors" }]
+
+# Runtime deps are installed via conda (environment.yml); this section is intentionally
+# empty so `pip install -e .` does not try to resolve heavy scientific stacks from PyPI.
+dependencies = []
+
+[project.scripts]
+aimip-build = "aimip_catalog.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: tests that walk the full local mirror or build real icechunk stores; opt in with --runslow",
+]
