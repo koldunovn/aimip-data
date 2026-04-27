@@ -163,39 +163,37 @@ The biggest unknown in the plan is buried here: can VirtualiZarr emit references
 - Create: `/home/a/a270088/PYTHON/aimip-data/notebooks/poc_single_store.ipynb` (committed with cleared outputs)
 
 **Step 5a — URL-substitution spike (do this first):**
-- [ ] in a scratch script or notebook cell, try the three approaches on **one sample file** (`/work/.../NVIDIA/.../cBottle-1-3/aimip/r1i1p1f1/Amon/clivi/gn/v20260323/clivi_Amon_*.nc`) in priority order:
-  - (a) `ObjectStoreRegistry` mapping both `s3://ai-mip/` (anonymous DKRZ endpoint) and `file:///work/.../`; pass the **s3 URL** to `open_virtual_dataset` and let the registry resolve metadata reads to whichever store has it.
-  - (b) open from `file://` URL, then post-process the resulting `ManifestArray`'s chunk-manifest URL prefix to rewrite local paths to `s3://ai-mip/...` before `to_icechunk`.
-  - (c) symlink farm: build a `file://` tree mirroring `s3://ai-mip/` paths and tell VirtualiZarr the s3 prefix maps to the symlinked tree.
-- [ ] confirm by re-opening the persisted store and checking the chunk manifest contains `s3://ai-mip/...` URLs (e.g. via `icechunk.Repository.open(...)` + zarr metadata inspection).
-- [ ] **decision gate:** if all three approaches fail or produce references that don't resolve from S3, **stop and consult the user** — the persistence model may need to fall back to kerchunk JSON as primary. Do not proceed to Step 5b.
-- [ ] document the chosen approach as a docstring at the top of `build.py`.
+- [x] in a scratch script or notebook cell, try the three approaches on **one sample file** (`/work/.../NVIDIA/.../cBottle-1-3/aimip/r1i1p4f1/Amon/clivi/gn/v20260323/clivi_Amon_*.nc`) in priority order. **Approach (a) worked on first try** with one wrinkle: the DKRZ endpoint is MinIO/Ceph-style so both the obstore `S3Store` (build) and the icechunk `VirtualChunkContainer` (read) need `force_path_style=True`. No other approach explored — (a) is sufficient.
+- [x] confirm by re-opening the persisted store and checking the chunk manifest contains `s3://ai-mip/...` URLs. **Result: 555/555 chunks of the cBottle clivi Amon file are s3-prefixed.** End-to-end value match: `clivi[0,0]` raw NetCDF read = virtual icechunk read = `0.0348613...`. Store size: 305.8 KiB vs source NetCDF 95.1 MiB (0.314% — proof of virtualness).
+- [x] **decision gate:** approach (a) succeeded; proceed to Step 5b.
+- [x] documented the chosen approach as a docstring at the top of `build.py`.
 
 **Step 5b — build module (only if 5a succeeded):**
-- [ ] implement `coords_to_load(ds: xr.Dataset) -> list[str]` that returns variables which are coordinates or end with `_bnds` (auto-detected, not an allowlist). Always-virtual data variables = everything else.
-- [ ] implement `build_virtual_group(files: list[Facets]) -> xr.Dataset`:
-  - group `files` by `variable_id`
-  - for each variable, build per-file virtual datasets via `open_virtual_dataset(url=to_s3_url(f.raw_path), parser=HDFParser(), registry=registry, loadable_variables=coords_to_load(...))`. If a single file fails (corrupt, unreadable), log a warning and drop just that file from the variable's list — don't crash the group.
-  - if a variable ends up with zero readable files, drop the variable entirely and add it to a `dropped_variables` list returned alongside the dataset (for provenance).
-  - if multiple files for a variable, `xr.concat([...], dim="time", coords="minimal", compat="override")`
-  - `xr.merge` across variables with `compat="override", join="exact"`
-  - return `(merged_virtual_dataset, dropped_variables)`
-- [ ] all build-time S3 reads must be **anonymous** (no env-var credentials). Pass `storage_options={'anon': True, 'client_kwargs': {'endpoint_url': 'https://s3.eu-dkrz-1.dkrz.cloud'}}` (or whatever the equivalent VirtualiZarr/icechunk parameter is) and document this is non-negotiable. Add a startup assertion: warn loudly if `AWS_ACCESS_KEY_ID` is set in the env when building.
-- [ ] before persisting, set provenance global attrs on the merged dataset:
-  - `aimip_build_timestamp` (ISO 8601, UTC)
-  - `aimip_source_files_count`
-  - `aimip_dropped_variables` (joined string or empty)
-  - `aimip_virtualizarr_version`, `aimip_icechunk_version`, `aimip_catalog_version`
-  - `aimip_store_key` (the StoreKey rendered as a string)
-- [ ] implement `persist_to_icechunk(vds, dest: Path, branch: str = "main", commit_msg: str) -> None`: create-or-open icechunk repo at `dest` (local storage), writable session, `vds.vz.to_icechunk(session.store)`, commit.
-- [ ] implement `build_one_store(store_key, files, dest_root, *, kerchunk_debug=False) -> Path`. If `kerchunk_debug=True`, also write a `_kerchunk.json` sidecar via the appropriate VirtualiZarr API in the same dest dir — this is the kerchunk fallback (helper only, no CLI flag).
-- [ ] write `notebooks/poc_single_store.ipynb`: run `build_one_store` on the cBottle-1-3 / aimip / r1i1p1f1 / Amon / gn group into `/tmp/aimip_poc/store/`, open with `xr.open_zarr(repo.readonly_session("main").store, zarr_format=3, consolidated=False)`, print summary + global attrs. Clear outputs before commit.
-- [ ] write `test_build.py` (integration tests, marked `@pytest.mark.slow`):
-  - [ ] uses the shared `poc_store` fixture from conftest. Open the POC store with `xr.open_zarr` and assert: variable names match expected, dim sizes match, the global `aimip_build_timestamp` attr is set, one numeric value matches a direct read of the underlying NetCDF.
-  - [ ] verify the chunk manifest references `s3://ai-mip/...` URLs (not `file://`).
-  - [ ] unit test (not slow): `build_virtual_group` returns `(ds, dropped)` correctly when given a manually-constructed list with one bad path; the bad variable appears in `dropped`.
-- [ ] run `mamba run -n aimip-virt pytest tests/test_build.py --runslow -q` — must pass before Task 6
-- [ ] ➕ if URL substitution needs significant code, factor it into `aimip_catalog.url`
+- [x] implement `coords_to_load(file_path, data_variable) -> list[str]` — opens the source file's headers via `xarray.open_dataset(..., chunks={}, decode_cf=False, engine="h5netcdf")` and returns every variable name except the named `data_variable`. AIMIP files follow the CMIP6 one-data-var-per-file convention, so this is a clean rule. (Switched away from the "coords + *_bnds" auto-detect because the data-var-only-virtual rule is simpler and matches what we actually need.)
+- [x] implement `build_virtual_group(files) -> (xr.Dataset, dropped_variables)`:
+  - group by `variable_id`
+  - per variable: open virtual datasets from `s3://ai-mip/...` via `open_virtual_dataset(url=..., registry=..., parser=HDFParser(), loadable_variables=coords_to_load(...))`. Log + skip individual file failures (corrupt/missing).
+  - per variable: if all files fail, drop the variable and append to `dropped_variables`.
+  - per variable: `xr.concat(..., dim="time", coords="minimal", compat="override")` for multi-file; pass-through for single-file.
+  - cross-variable: `xr.merge(..., compat="override", join="exact")`.
+  - returns `(merged_dataset, dropped_variables)`.
+- [x] anonymous-only S3 build reads: `_assert_anonymous_env()` warns loudly if `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN` are set. `S3Store(skip_signature=True)` for the obstore registry.
+- [x] provenance attrs set by `build_virtual_group` before persist: `aimip_build_timestamp`, `aimip_source_files_count`, `aimip_dropped_variables`, `aimip_virtualizarr_version`, `aimip_icechunk_version`, `aimip_catalog_version`. `aimip_store_key` set by `build_one_store`.
+- [x] implement `persist_to_icechunk(vds, dest, *, commit_msg, branch="main")` — create-or-open icechunk repo with the configured `VirtualChunkContainer` (`s3://ai-mip/`, anonymous, path-style); writable session; `vds.vz.to_icechunk(session.store)`; commit. `VIRTUAL_AUTH = {"s3://ai-mip/": None}` (anonymous read auth) used at both create and open time.
+- [x] implement `open_icechunk_dataset(dest, *, branch="main")` — convenience for tests + Task 6's IcechunkSource.
+- [x] implement `build_one_store(store_key, files, dest_root, *, kerchunk_debug=False) -> Path` — composes everything; sets `aimip_store_key` attr; optionally calls `dump_kerchunk_sidecar`.
+- [x] implement `dump_kerchunk_sidecar(vds, dest_dir) -> Path` using `vds.vz.to_kerchunk(filepath=..., format="json")` (note: VirtualiZarr 2.6 method is `to_kerchunk`, not `to_kerchunk_json`).
+- [x] wrote `notebooks/poc_single_store.ipynb`: scans the mirror, builds the POC store, opens it, prints provenance attrs, value-checks against direct NetCDF, prints store-vs-source size ratio. Cleared outputs; cell IDs normalised.
+- [x] write `test_build.py` (8 tests, 2 fast + 6 slow):
+  - fast: `coords_to_load` excludes the named data var; handles scalar vars (synthetic NetCDFs).
+  - slow: shared session fixture `poc_store` builds the POC group once; consumers reuse.
+    - opens with expected variables + provenance attrs
+    - chunk manifest registered for `s3://ai-mip/`
+    - one numeric value matches a direct `netCDF4.Dataset(...)` read
+    - icechunk store is < 10 MB despite multi-GB virtual dataset (proof of virtualness)
+    - `build_virtual_group` drops a variable whose only file is unreadable (path under mirror but missing)
+    - `dump_kerchunk_sidecar` writes valid JSON containing chunk refs of the form `[s3://ai-mip/..., offset, length]` (test parses the JSON; the file double-escapes slashes so substring search would miss them)
+- [x] run `mamba run -n aimip-virt pytest --runslow -q` — **62 pass** (35 facets + 19 scan + 8 build) in 3:17.
 
 ### Task 6: IcechunkSource intake driver (search first, then implement)
 

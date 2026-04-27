@@ -1,0 +1,313 @@
+"""Build virtual icechunk stores from groups of AIMIP NetCDF files.
+
+The build module turns a list of :class:`Facets` (one store group) into one
+icechunk repository whose chunk manifest references ``s3://ai-mip/...``
+URLs. Coordinate and bounds variables are baked in eagerly; main data
+variables stay virtual.
+
+URL-substitution approach (resolved during the Task 5 spike):
+
+* Opens source files directly from ``s3://ai-mip/`` (anonymous, DKRZ
+  endpoint). The chunk manifest naturally contains s3 URLs because that's
+  what we passed in.
+* No local-mirror reads during build, no manifest rewriting. Build is
+  ~5-10 s/file for metadata; runs once per group.
+* The MinIO/Ceph-style DKRZ endpoint requires ``force_path_style=True`` on
+  both the obstore S3Store (used by virtualizarr) and the icechunk
+  VirtualChunkContainer (used at read time).
+
+Anonymous reads are non-negotiable. :func:`_assert_anonymous_env` warns at
+build start if AWS credentials are present in the environment.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import logging
+import os
+import warnings
+from collections.abc import Iterable
+from pathlib import Path
+
+import icechunk
+import virtualizarr as _vz_module
+import xarray as xr
+from obspec_utils.registry import ObjectStoreRegistry
+from obstore.store import S3Store
+from virtualizarr import open_virtual_dataset
+from virtualizarr.parsers import HDFParser
+
+from aimip_catalog import __version__ as _CATALOG_VERSION
+from aimip_catalog.facets import Facets, to_s3_url
+from aimip_catalog.scan import StoreKey
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Endpoint + bucket constants. DKRZ S3 is MinIO/Ceph behind the scenes;
+# requires path-style URLs and signature-skipping for anonymous access.
+# ---------------------------------------------------------------------------
+
+DKRZ_ENDPOINT = "https://s3.eu-dkrz-1.dkrz.cloud"
+S3_BUCKET = "ai-mip"
+S3_URL_PREFIX = "s3://ai-mip/"
+VIRTUAL_AUTH: dict[str, None] = {S3_URL_PREFIX: None}  # anonymous read auth
+
+_PARSER = HDFParser()
+
+
+def _assert_anonymous_env() -> None:
+    """Warn loudly if AWS credentials leak into the build environment.
+
+    Build-time S3 reads must be anonymous; credentials change resolution
+    behaviour and can mask real configuration drift.
+    """
+    leaked = [
+        v
+        for v in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
+        if os.environ.get(v)
+    ]
+    if leaked:
+        warnings.warn(
+            f"AWS env vars set ({leaked}); build expects anonymous S3 reads. "
+            "Unset them before running if unintentional.",
+            stacklevel=2,
+        )
+
+
+def _make_registry() -> ObjectStoreRegistry:
+    store = S3Store(
+        bucket=S3_BUCKET,
+        endpoint=DKRZ_ENDPOINT,
+        skip_signature=True,
+    )
+    return ObjectStoreRegistry(stores={f"s3://{S3_BUCKET}": store})
+
+
+def _make_repo_config() -> icechunk.RepositoryConfig:
+    config = icechunk.RepositoryConfig.default()
+    config.set_virtual_chunk_container(
+        icechunk.VirtualChunkContainer(
+            url_prefix=S3_URL_PREFIX,
+            store=icechunk.s3_store(
+                endpoint_url=DKRZ_ENDPOINT,
+                anonymous=True,
+                s3_compatible=True,
+                force_path_style=True,
+            ),
+            name="aimip",
+        )
+    )
+    return config
+
+
+# ---------------------------------------------------------------------------
+# Load/keep-virtual classification.
+# ---------------------------------------------------------------------------
+
+
+def coords_to_load(file_path: str | Path, data_variable: str) -> list[str]:
+    """Return variable names to load eagerly into the icechunk store.
+
+    AIMIP files follow the CMIP6 convention of one main data variable per
+    file (named ``data_variable`` here). Everything else — coords, bounds,
+    scalars (``crs``, ``height``, etc.) — is small enough to bake in,
+    making metadata access from the resulting icechunk store cheap.
+    """
+    with xr.open_dataset(
+        file_path, chunks={}, decode_cf=False, decode_times=False, engine="h5netcdf"
+    ) as ds:
+        return sorted(n for n in ds.variables if n != data_variable)
+
+
+# ---------------------------------------------------------------------------
+# Per-group build pipeline.
+# ---------------------------------------------------------------------------
+
+
+def build_virtual_group(files: Iterable[Facets]) -> tuple[xr.Dataset, list[str]]:
+    """Build the merged virtual ``xr.Dataset`` for one store group.
+
+    Algorithm:
+
+    1. Group ``files`` by ``variable_id``.
+    2. For each variable, open every file as a virtual dataset (s3 URL,
+       anonymous). If a file fails, log and drop it from that variable's
+       list.
+    3. If a variable's file list is empty, drop the variable and append it
+       to ``dropped_variables``.
+    4. Per-variable: ``xr.concat`` along ``time`` (single-file variables
+       fall through unchanged).
+    5. Cross-variable ``xr.merge`` with ``compat="override", join="exact"``.
+    6. Bake in provenance attrs (timestamp, file count, dropped vars,
+       package versions, store key — but the caller sets ``aimip_store_key``).
+
+    Returns ``(merged_dataset, dropped_variables)``.
+    """
+    _assert_anonymous_env()
+    registry = _make_registry()
+
+    by_var: dict[str, list[Facets]] = {}
+    for f in files:
+        by_var.setdefault(f.variable_id, []).append(f)
+
+    if not by_var:
+        raise ValueError("build_virtual_group called with no files")
+
+    var_datasets: list[xr.Dataset] = []
+    dropped: list[str] = []
+
+    for var_id in sorted(by_var):
+        var_files = sorted(
+            by_var[var_id],
+            key=lambda f: f.time_range[0] if f.time_range else "",
+        )
+        per_file: list[xr.Dataset] = []
+        for f in var_files:
+            url = to_s3_url(f.raw_path)
+            try:
+                loadable = coords_to_load(f.raw_path, var_id)
+            except Exception as exc:
+                logger.warning("coords_to_load failed for %s: %s", url, exc)
+                continue
+            try:
+                vds = open_virtual_dataset(
+                    url=url,
+                    registry=registry,
+                    parser=_PARSER,
+                    loadable_variables=loadable,
+                )
+                per_file.append(vds)
+            except Exception as exc:
+                logger.warning("open_virtual_dataset failed for %s: %s", url, exc)
+                continue
+
+        if not per_file:
+            logger.warning("dropping variable %s — no readable files", var_id)
+            dropped.append(var_id)
+            continue
+
+        var_ds = (
+            per_file[0]
+            if len(per_file) == 1
+            else xr.concat(per_file, dim="time", coords="minimal", compat="override")
+        )
+        var_datasets.append(var_ds)
+
+    if not var_datasets:
+        raise ValueError("all variables in group dropped — no readable files")
+
+    merged = xr.merge(var_datasets, compat="override", join="exact")
+
+    # Provenance — caller may add `aimip_store_key`.
+    merged.attrs["aimip_build_timestamp"] = _dt.datetime.now(_dt.UTC).isoformat()
+    merged.attrs["aimip_source_files_count"] = sum(len(v) for v in by_var.values())
+    merged.attrs["aimip_dropped_variables"] = ",".join(dropped)
+    merged.attrs["aimip_virtualizarr_version"] = _vz_module.__version__
+    merged.attrs["aimip_icechunk_version"] = icechunk.__version__
+    merged.attrs["aimip_catalog_version"] = _CATALOG_VERSION
+
+    return merged, dropped
+
+
+# ---------------------------------------------------------------------------
+# Persist + read helpers.
+# ---------------------------------------------------------------------------
+
+
+def persist_to_icechunk(
+    vds: xr.Dataset,
+    dest: Path | str,
+    *,
+    commit_msg: str,
+    branch: str = "main",
+) -> None:
+    """Persist a virtual dataset to a local icechunk repo at ``dest``.
+
+    Creates the repo if missing; opens it otherwise. Uses path-style S3 +
+    anonymous virtual-chunk auth so it works against the DKRZ endpoint.
+    """
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    storage = icechunk.local_filesystem_storage(str(dest))
+    config = _make_repo_config()
+    if any(dest.iterdir()):
+        repo = icechunk.Repository.open(
+            storage, config=config, authorize_virtual_chunk_access=VIRTUAL_AUTH
+        )
+    else:
+        repo = icechunk.Repository.create(
+            storage, config=config, authorize_virtual_chunk_access=VIRTUAL_AUTH
+        )
+    session = repo.writable_session(branch)
+    vds.vz.to_icechunk(session.store)
+    session.commit(commit_msg)
+
+
+def open_icechunk_dataset(dest: Path | str, *, branch: str = "main") -> xr.Dataset:
+    """Open a previously-persisted icechunk store as an ``xr.Dataset``.
+
+    Used in tests and by the IcechunkSource intake driver (Task 6).
+    """
+    storage = icechunk.local_filesystem_storage(str(Path(dest)))
+    repo = icechunk.Repository.open(
+        storage, authorize_virtual_chunk_access=VIRTUAL_AUTH
+    )
+    ro = repo.readonly_session(branch)
+    return xr.open_zarr(ro.store, zarr_format=3, consolidated=False)
+
+
+def dump_kerchunk_sidecar(vds: xr.Dataset, dest_dir: Path | str) -> Path:
+    """Write a kerchunk JSON sidecar (``_kerchunk.json``) next to a store.
+
+    Debug helper, not a parallel deliverable — useful for ``cat``/diffing
+    the chunk manifest when investigating issues. Not wired to a CLI flag.
+    """
+    dest_dir = Path(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    out = dest_dir / "_kerchunk.json"
+    vds.vz.to_kerchunk(filepath=str(out), format="json")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Top-level convenience: one StoreKey -> one icechunk repo on disk.
+# ---------------------------------------------------------------------------
+
+
+def build_one_store(
+    store_key: StoreKey,
+    files: list[Facets],
+    dest_root: Path | str,
+    *,
+    kerchunk_debug: bool = False,
+) -> Path:
+    """Build a single icechunk store for ``(store_key, files)`` under ``dest_root``.
+
+    On-disk layout: ``<dest_root>/<institution>/<source>/<exp>/<variant>/<table>/<grid>/``.
+    Returns the path to the created icechunk repo dir.
+    """
+    dest = Path(dest_root) / store_key.as_path()
+    vds, dropped = build_virtual_group(files)
+    vds.attrs["aimip_store_key"] = store_key.as_path()
+    persist_to_icechunk(vds, dest, commit_msg=f"build: {store_key.as_path()}")
+    if kerchunk_debug:
+        dump_kerchunk_sidecar(vds, dest)
+    if dropped:
+        logger.warning("store %s dropped variables: %s", store_key.as_path(), dropped)
+    return dest
+
+
+__all__ = [
+    "DKRZ_ENDPOINT",
+    "S3_BUCKET",
+    "S3_URL_PREFIX",
+    "VIRTUAL_AUTH",
+    "coords_to_load",
+    "build_virtual_group",
+    "persist_to_icechunk",
+    "open_icechunk_dataset",
+    "dump_kerchunk_sidecar",
+    "build_one_store",
+]
