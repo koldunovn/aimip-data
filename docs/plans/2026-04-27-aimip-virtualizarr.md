@@ -127,14 +127,15 @@ A future Phase 2 (out of scope here) will generate a STAC catalog from the same 
 - Create: `/home/a/a270088/PYTHON/aimip-data/src/aimip_catalog/facets.py`
 - Create: `/home/a/a270088/PYTHON/aimip-data/tests/test_facets.py`
 
-- [ ] in `facets.py`, define `@dataclass Facets` with fields `mip_era, activity_id, institution_id, source_id, experiment_id, variant_label, table_id, variable_id, grid_label, version, time_range, raw_path`
-- [ ] implement `parse_aimip_path(path: str | Path) -> Facets | None` that handles all 7 AI provider layouts (Ai2 / ArchesWeather V2 / ArchesWeather Gen-V2 / DLESyM / Google / NVIDIA / UMD-PARETO). Returns `None` for paths outside the AI catalog scope (e.g. ERA5, GPCP-SG, MPI-M).
-- [ ] implement `parse_reference_path(path) -> ReferenceFacets | None` for the flat ERA5/GPCP layout (fields: `source_id, frequency, variable_id, version, raw_path`).
-- [ ] implement normalisation rules: `aimip-{2,4}k → aimip-p{2,4}k`; strip cruft `NVIDIA/CMIP6/AIMIP/NVIDIA/` → `cBottle-1-3`; collapse `DLESyM/DLESyM` → `DLESyM`; map ArchesWeather files lacking version segment to `version="vNoversion"` (do **not** skip — better to surface the gap; document in `known_limitations.md`).
-- [ ] implement `to_s3_url(local_path: Path) -> str` that rewrites `/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/...` → `s3://ai-mip/...`. Handle relative paths and trailing slashes defensively.
-- [ ] write tests in `test_facets.py` with one parametrized case per provider, covering: successful parse, normalised facets match canonical CMIP6 DRS, MPI-M/ERA5/GPCP return `None` from `parse_aimip_path`, ERA5/GPCP succeed from `parse_reference_path`, NVIDIA path cruft stripped, DLESyM doubling collapsed, UMD-PARETO experiment normalised, ArchesWeather missing-version handled.
-- [ ] write `to_s3_url` tests for: under-mirror path, deeper path, file at root, idempotent on already-`s3://` URLs.
-- [ ] run `pytest tests/test_facets.py -q` — must pass before Task 4
+- [x] in `facets.py`, define `@dataclass Facets` with fields `mip_era, activity_id, institution_id, source_id, experiment_id, variant_label, table_id, variable_id, grid_label, version, time_range, raw_path`. Frozen dataclass so it's hashable.
+- [x] implement `parse_aimip_path(path: str | Path) -> Facets | None` that handles all 7 AI provider layouts (Ai2 / ArchesWeather V2 / ArchesWeather Gen-V2 / DLESyM / Google / NVIDIA / UMD-PARETO). Accepts absolute mirror paths, `s3://ai-mip/...` URLs, and relative paths. Returns `None` for paths outside the AI catalog scope (e.g. ERA5, GPCP-SG, MPI-M, README files).
+- [x] implement `parse_reference_path(path) -> ReferenceFacets | None` for the flat ERA5/GPCP layout (fields: `source_id, frequency, variable_id, version, time_range, raw_path`). Handles three sub-layouts (`ERA5/mon`, `ERA5/mon_1deg`, `ERA5/day_1deg`) plus the GPCP-SG `OBS_*` filename pattern.
+- [x] implement normalisation rules: `aimip-{2,4}k → aimip-p{2,4}k`; strip cruft `NVIDIA/CMIP6/AIMIP/NVIDIA/` → `cBottle-1-3`; collapse `DLESyM/DLESyM` → `DLESyM`; map ArchesWeather files lacking version segment to `version="vNoversion"` (do **not** skip — surface in `known_limitations.md`).
+- [x] ➕ **Discovered during testing:** ArchesWeatherGen-V2 has a unique nested-experiment layout `ArchesWeather/ArchesWeatherGen-V2/aimip-era5/<inner-exp>/<member>/...` (only 13 files). Collapsed to compound `experiment_id="aimip-era5-p2k"` so we don't lose the data and don't need a new sub_experiment_id facet. Document in `known_limitations.md`.
+- [x] implement `to_s3_url(local_path: Path) -> str` that rewrites `/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/...` → `s3://ai-mip/...`. Idempotent on s3 URLs; rejects relative paths and paths outside the mirror with `ValueError`.
+- [x] write tests in `test_facets.py` with one parametrized case per provider (12 AI + 3 reference), exclusion tests (MPI-M, ERA5, GPCP, README, bucket-root), `to_s3_url` round-trip tests, and frozen/hashable assertions. **35 tests, all pass.**
+- [x] write `to_s3_url` tests for: under-mirror path, file at root, idempotent on already-`s3://` URLs, trailing-slash handling, Path-object input, rejection of paths outside the mirror, rejection of relative paths.
+- [x] run `pytest tests/test_facets.py -q` — passed (35/35). Live mirror scan: **3833 AI + 39 reference + 50 MPI-M-excluded = 3922 total files**, no other unparsed cases.
 
 ### Task 4: Mirror scanner & group builder (`aimip_catalog.scan`)
 
