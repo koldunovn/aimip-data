@@ -33,9 +33,9 @@ from pathlib import Path
 from typing import Any
 
 from aimip_catalog.build import VIRTUAL_AUTH, build_one_store
-from aimip_catalog.facets import parse_aimip_path
+from aimip_catalog.facets import parse_aimip_path, parse_reference_path
 from aimip_catalog.scan import StoreKey, group_by_store, scan_mirror, summarise_groups
-from aimip_catalog.yaml_tree import emit_tree
+from aimip_catalog.yaml_tree import emit_reference_tree, emit_tree
 
 logger = logging.getLogger(__name__)
 
@@ -265,6 +265,48 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _run_reference(args: argparse.Namespace, catalog_root: Path) -> int:
+    """Reference catalog: scan + emit, no build step (raw NetCDFs, no virtualization).
+
+    The leaf URLs use ``--store-url-root`` if it points at a bucket-style root
+    (``s3://ai-mip`` or ``file:///work/.../ai-mip``), otherwise they default to
+    ``s3://ai-mip`` so the catalog is portable.
+    """
+    print(f"scanning mirror: {args.mirror_root}  (parser=parse_reference_path)")
+    refs = scan_mirror(args.mirror_root, parser=parse_reference_path)
+    if not refs:
+        print("no reference files found", file=sys.stderr)
+        return 1
+
+    # Choose data_root_url. Default to s3://ai-mip; if --store-url-root looks like
+    # a bucket root (file://.../ai-mip) we use that instead so local-dev works.
+    if args.store_url_root and args.store_url_root.rstrip("/").endswith("ai-mip"):
+        data_root_url = args.store_url_root.rstrip("/")
+    elif args.store_url_root and args.store_url_root.startswith(("s3://", "file://")):
+        # Use as-is even if it doesn't end with /ai-mip (caller knows what they want)
+        data_root_url = args.store_url_root.rstrip("/")
+    else:
+        data_root_url = "s3://ai-mip"
+
+    from collections import Counter
+    by_source = Counter(r.source_id for r in refs)
+    print(f"plan: {sum(by_source.values())} reference files; data_root_url={data_root_url}")
+    for s, n in sorted(by_source.items()):
+        print(f"  {s}: {n} files")
+
+    if args.dry_run:
+        print("--dry-run: no I/O performed.")
+        return 0
+
+    catalog_root.mkdir(parents=True, exist_ok=True)
+    counts = emit_reference_tree(refs, catalog_root, data_root_url=data_root_url)
+    print(
+        f"\nemit_reference_tree: wrote {counts['intermediate']} intermediate + "
+        f"{counts['leaf']} leaf YAMLs under {catalog_root / 'observations'}"
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_arg_parser().parse_args(argv)
     logging.basicConfig(
@@ -273,19 +315,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     _check_no_aws_creds()
 
-    if args.scope != "ai":
-        print(
-            f"--scope={args.scope} not supported in v1 (Task 10 adds reference catalog).",
-            file=sys.stderr,
-        )
-        return 2
-
     catalog_root: Path = args.catalog_root
     store_url_root: str = args.store_url_root or f"file://{catalog_root}"
     formats = tuple(s.strip() for s in args.formats.split(",") if s.strip())
     if not all(f in {"icechunk", "json"} for f in formats):
         print(f"--formats must be a subset of icechunk,json (got {args.formats!r})", file=sys.stderr)
         return 2
+
+    if args.scope == "reference":
+        return _run_reference(args, catalog_root)
 
     print(f"scanning mirror: {args.mirror_root}")
     facets = scan_mirror(args.mirror_root, parser=parse_aimip_path)

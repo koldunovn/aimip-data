@@ -35,7 +35,7 @@ from typing import Any
 
 import yaml
 
-from aimip_catalog.facets import Facets
+from aimip_catalog.facets import MIRROR_ROOT, Facets, ReferenceFacets
 from aimip_catalog.scan import StoreKey
 
 logger = logging.getLogger(__name__)
@@ -319,8 +319,129 @@ def emit_tree(
     return counts
 
 
+REFERENCE_LEAF_DRIVER = "intake_xarray.netcdf.NetCDFSource"
+
+
+def _reference_leaf_entry(
+    facet: ReferenceFacets, data_root_url: str
+) -> dict[str, Any]:
+    """Build a stock-`intake_xarray.NetCDFSource` leaf for one observation file.
+
+    Reference data is **not virtualized** — the leaf points at the raw NetCDF
+    on S3 (or its local mirror) so anyone with stock xarray + intake-xarray
+    can open it without the aimip catalog package.
+    """
+    # The raw_path lives under the local mirror root; convert to a URL under data_root_url
+    rel = Path(facet.raw_path).relative_to(MIRROR_ROOT)
+    urlpath = f"{data_root_url.rstrip('/')}/{rel.as_posix()}"
+    args: dict[str, Any] = {
+        "urlpath": urlpath,
+        "xarray_kwargs": {"engine": "h5netcdf"},
+    }
+    if urlpath.startswith("s3://"):
+        args["storage_options"] = {
+            "anon": True,
+            "endpoint_url": DKRZ_ENDPOINT,
+        }
+    description = (
+        f"{facet.source_id} {facet.frequency} {facet.variable_id} "
+        f"({facet.time_range[0]}-{facet.time_range[1]} ver={facet.version})"
+        if facet.time_range
+        else f"{facet.source_id} {facet.frequency} {facet.variable_id}"
+    )
+    return {
+        "driver": REFERENCE_LEAF_DRIVER,
+        "args": args,
+        "description": description,
+        "metadata": {
+            "source_id": facet.source_id,
+            "frequency": facet.frequency,
+            "variable_id": facet.variable_id,
+            "version": facet.version,
+            "time_range": list(facet.time_range) if facet.time_range else None,
+            "raw_path": facet.raw_path,
+        },
+    }
+
+
+def emit_reference_tree(
+    reference_facets: Iterable[ReferenceFacets],
+    catalog_root: Path | str,
+    data_root_url: str = "s3://ai-mip",
+) -> dict[str, int]:
+    """Emit ``observations/<source>/catalog.yaml`` + ``observations/catalog.yaml``.
+
+    Each entry under a source's catalog is a stock
+    ``intake_xarray.netcdf.NetCDFSource`` pointing at the raw NetCDF file
+    (anonymous S3 read by default). No virtualization or icechunk involved
+    — these are ~39 small reference files (ERA5 + GPCP-SG); virtualizing
+    them adds complexity without measurable benefit.
+
+    Parameters
+    ----------
+    reference_facets:
+        Output of ``scan_mirror(..., parser=parse_reference_path)``.
+    catalog_root:
+        Local directory; tree lands under ``<catalog_root>/observations/``.
+    data_root_url:
+        URL prefix for the raw data — ``s3://ai-mip`` for production
+        (default), ``file:///work/.../minio_copy/ai-mip`` for local dev.
+
+    Entry naming inside each per-source catalog: ``<frequency>_<variable_id>``
+    (e.g. ``mon_tas``). Collisions get ``_1``, ``_2`` suffixes.
+    """
+    catalog_root = Path(catalog_root)
+    obs_root = catalog_root / "observations"
+    obs_root.mkdir(parents=True, exist_ok=True)
+
+    by_source: dict[str, list[ReferenceFacets]] = defaultdict(list)
+    for f in reference_facets:
+        by_source[f.source_id].append(f)
+    if not by_source:
+        return {"intermediate": 0, "leaf": 0, "total": 0}
+
+    counts = {"intermediate": 0, "leaf": 0}
+
+    for source, files in sorted(by_source.items()):
+        sources_block: dict[str, Any] = {}
+        for f in sorted(files, key=lambda x: (x.frequency, x.variable_id, x.raw_path)):
+            base = (
+                f"{f.frequency}_{f.variable_id}"
+                if f.frequency and f.frequency != "unknown"
+                else f.variable_id
+            )
+            name = base
+            i = 1
+            while name in sources_block:
+                name = f"{base}_{i}"
+                i += 1
+            sources_block[name] = _reference_leaf_entry(f, data_root_url)
+        body = {
+            "sources": sources_block,
+            "metadata": {
+                "description": f"{source} reference data ({len(files)} files)"
+            },
+        }
+        _write_yaml(obs_root / source / "catalog.yaml", body)
+        counts["leaf"] += 1
+
+    children = {source: f"{source}/catalog.yaml" for source in sorted(by_source)}
+    _write_yaml(
+        obs_root / "catalog.yaml",
+        _intermediate_yaml(
+            children,
+            description="Reference / observation data (sibling of CMIP6/AIMIP)",
+        ),
+    )
+    counts["intermediate"] += 1
+    counts["total"] = counts["intermediate"] + counts["leaf"]
+    return counts
+
+
 __all__ = [
     "DKRZ_ENDPOINT",
     "HIERARCHY",
+    "REFERENCE_LEAF_DRIVER",
     "emit_tree",
+    "emit_reference_tree",
 ]

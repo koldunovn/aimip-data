@@ -315,14 +315,15 @@ Single-process serial v1. Parallelism (`--workers`) and hierarchical filtering d
 For ~39 small files, virtualization is over-engineering. Use stock `intake_xarray.NetCDFSource` entries pointing at the s3 URLs.
 
 **Files:**
-- Modify: `/home/a/a270088/PYTHON/aimip-data/src/aimip_catalog/yaml_tree.py` (add `emit_reference_tree(...)`)
-- Modify: `/home/a/a270088/PYTHON/aimip-data/src/aimip_catalog/cli.py` (handle `--scope reference`)
-- Modify: `/home/a/a270088/PYTHON/aimip-data/tests/test_yaml_tree.py` (add reference test)
+- Modified: `src/aimip_catalog/yaml_tree.py` — added `emit_reference_tree(refs, catalog_root, data_root_url)` + `_reference_leaf_entry(facet, data_root_url)` + `REFERENCE_LEAF_DRIVER` constant.
+- Modified: `src/aimip_catalog/cli.py` — added `_run_reference(args, catalog_root)` helper; `main` now dispatches to it when `--scope reference`. Picks `data_root_url` from `--store-url-root` if given, else defaults to `s3://ai-mip`.
+- Modified: `tests/test_yaml_tree.py` — 5 new tests (synthetic 3-leaf emit, local-data-root no-storage_options, name-collision handling, intake navigation, slow live-mirror end-to-end open).
+- Modified: `tests/test_cli.py` — replaced the "v1 doesn't support reference" test with two real ones: `--scope reference --dry-run` reports counts; `--scope reference` writes the per-source catalog YAMLs.
 
-- [ ] in `yaml_tree.py`, add `emit_reference_tree(reference_facets, catalog_root, store_url_root)` that emits `<catalog_root>/observations/catalog.yaml` referencing `ERA5/catalog.yaml` and `GPCP-SG/catalog.yaml`. Each leaf is one `intake_xarray.NetCDFSource` per file with `urlpath: "{store_url_root}/<provider>/.../<file>.nc"` and `args.xarray_kwargs.engine: 'h5netcdf'`. ERA5 leaves are keyed by `(frequency, variable_id)`; GPCP-SG has only one file.
-- [ ] in `cli.py`, when `--scope reference`: scan with `parse_reference_path`, then call `emit_reference_tree`. No icechunk build step.
-- [ ] add to `tests/test_yaml_tree.py` a small test: emit a synthetic 2-leaf reference tree, load via `intake.open_catalog`, verify the leaves are `NetCDFSource` instances with correct urlpaths.
-- [ ] run `mamba run -n aimip-virt pytest tests/test_yaml_tree.py -q` — must pass before Task 11
+- [x] in `yaml_tree.py`, `emit_reference_tree(refs, catalog_root, data_root_url="s3://ai-mip")` emits `<catalog_root>/observations/catalog.yaml` referencing `ERA5/catalog.yaml` and `GPCP-SG/catalog.yaml`. Each leaf is one `intake_xarray.netcdf.NetCDFSource` per file with `urlpath: "{data_root_url}/<provider>/.../<file>.nc"`, `xarray_kwargs.engine: 'h5netcdf'`, plus anonymous `storage_options` (`anon: true`, DKRZ endpoint) when the URL is `s3://`. Per-source entries keyed by `<frequency>_<variable_id>` with `_1`/`_2` collision suffixes (ERA5 has the same variable in `mon` and `mon_1deg`).
+- [x] in `cli.py`, `--scope reference` triggers a different code path: `scan_mirror(parser=parse_reference_path)` + `emit_reference_tree`, no build. Default exit 0; reports per-source counts. `--dry-run` short-circuits before emit.
+- [x] tests cover emit structure, intake navigation, collision handling, and the live-mirror end-to-end (loads one ERA5 NetCDF via the catalog and asserts xarray Dataset).
+- [x] run `mamba run -n aimip-virt pytest --runslow -q` — passed (**101 tests in 2:06**, +6 from Task 9: 4 emit_reference_tree + 1 slow live + 2 CLI reference tests, minus 1 retired "unsupported" test).
 
 ### Task 11: README + docs
 

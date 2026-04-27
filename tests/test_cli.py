@@ -77,11 +77,36 @@ def test_cli_filter_no_match_returns_1(tmp_path: Path, capsys: pytest.CaptureFix
     assert "no groups match --filter NoSuchInstitution" in capsys.readouterr().err
 
 
-def test_cli_scope_reference_returns_2(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
-    """v1 doesn't support reference scope yet (Task 10)."""
-    rc = main(["--scope", "reference", "--catalog-root", str(tmp_path), "--dry-run"])
-    assert rc == 2
-    assert "not supported in v1" in capsys.readouterr().err
+def test_cli_scope_reference_dry_run(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    """--scope reference scans + reports without building (no virtualization step)."""
+    rc = main(
+        [
+            "--scope", "reference",
+            "--mirror-root", "/work/ab0995/a270088/AIMIP/minio_copy/ai-mip",
+            "--catalog-root", str(tmp_path),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "ERA5: 38 files" in out
+    assert "GPCP-SG: 1 files" in out
+
+
+def test_cli_scope_reference_emits_yamls(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    """--scope reference (no --dry-run) writes observations/<source>/catalog.yaml."""
+    rc = main(
+        [
+            "--scope", "reference",
+            "--mirror-root", "/work/ab0995/a270088/AIMIP/minio_copy/ai-mip",
+            "--catalog-root", str(tmp_path),
+        ]
+    )
+    assert rc == 0
+    obs = tmp_path / "observations"
+    assert (obs / "catalog.yaml").exists()
+    assert (obs / "ERA5" / "catalog.yaml").exists()
+    assert (obs / "GPCP-SG" / "catalog.yaml").exists()
 
 
 def test_cli_invalid_formats_returns_2(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:

@@ -16,10 +16,10 @@ import intake_xarray
 import pytest
 import yaml
 
-from aimip_catalog.facets import Facets
+from aimip_catalog.facets import Facets, ReferenceFacets
 from aimip_catalog.intake_icechunk import IcechunkSource
 from aimip_catalog.scan import StoreKey
-from aimip_catalog.yaml_tree import emit_tree
+from aimip_catalog.yaml_tree import emit_reference_tree, emit_tree
 
 
 def _facets(*, variable_id: str = "tas", **overrides) -> Facets:
@@ -199,6 +199,115 @@ def test_emit_tree_intermediate_uses_template_dir(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Slow integration test: emit a one-leaf tree against the real POC build
 # ---------------------------------------------------------------------------
+
+
+def _ref_facets(**overrides) -> ReferenceFacets:
+    base = dict(
+        source_id="ERA5",
+        frequency="mon",
+        variable_id="tas",
+        version="v1",
+        time_range=("1978", "2024"),
+        raw_path="/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/ERA5/mon_1deg/native6_ERA5_an_v1_Amon_tas_1978-2024.nc",
+    )
+    base.update(overrides)
+    return ReferenceFacets(**base)
+
+
+def test_emit_reference_tree_writes_per_source_yamls(tmp_path: Path) -> None:
+    refs = [
+        _ref_facets(variable_id="tas", raw_path="/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/ERA5/mon/ERA5_tas_mon_full_sfc_1940-2024.nc"),
+        _ref_facets(variable_id="hus", raw_path="/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/ERA5/mon_1deg/native6_ERA5_an_v1_Amon_hus_1978-2024.nc"),
+        _ref_facets(
+            source_id="GPCP-SG", variable_id="pr", version="2.3", time_range=("1979", "2024"),
+            raw_path="/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/GPCP-SG/OBS_GPCP-SG_atmos_2.3_Amon_pr_1979-2024.nc",
+        ),
+    ]
+    counts = emit_reference_tree(refs, tmp_path, data_root_url="s3://ai-mip")
+    assert counts["leaf"] == 2  # one per source
+    assert counts["intermediate"] == 1  # observations/catalog.yaml
+
+    obs_root = tmp_path / "observations"
+    assert (obs_root / "catalog.yaml").exists()
+    assert (obs_root / "ERA5" / "catalog.yaml").exists()
+    assert (obs_root / "GPCP-SG" / "catalog.yaml").exists()
+
+    era5 = yaml.safe_load((obs_root / "ERA5" / "catalog.yaml").read_text())
+    sources = era5["sources"]
+    assert "mon_tas" in sources and "mon_hus" in sources
+    # Each leaf is intake_xarray's NetCDFSource pointing at s3://ai-mip/ERA5/...
+    tas = sources["mon_tas"]
+    assert tas["driver"] == "intake_xarray.netcdf.NetCDFSource"
+    assert tas["args"]["urlpath"].startswith("s3://ai-mip/ERA5/")
+    assert tas["args"]["urlpath"].endswith(".nc")
+    assert tas["args"]["storage_options"] == {
+        "anon": True,
+        "endpoint_url": "https://s3.eu-dkrz-1.dkrz.cloud",
+    }
+
+
+def test_emit_reference_tree_local_data_root(tmp_path: Path) -> None:
+    """When data_root_url is file://, no storage_options block (anonymous-S3 specific)."""
+    refs = [
+        _ref_facets(
+            raw_path="/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/ERA5/mon/foo.nc",
+        ),
+    ]
+    emit_reference_tree(refs, tmp_path, data_root_url="file:///work/ab0995/a270088/AIMIP/minio_copy/ai-mip")
+    era5 = yaml.safe_load((tmp_path / "observations" / "ERA5" / "catalog.yaml").read_text())
+    leaf = next(iter(era5["sources"].values()))
+    assert leaf["args"]["urlpath"].startswith("file:///work/")
+    assert "storage_options" not in leaf["args"]
+
+
+def test_emit_reference_tree_collision_handling(tmp_path: Path) -> None:
+    """Two refs with the same (frequency, variable_id) get distinct entry names."""
+    refs = [
+        _ref_facets(variable_id="tas", raw_path="/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/ERA5/mon/file_a.nc"),
+        _ref_facets(variable_id="tas", raw_path="/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/ERA5/mon_1deg/file_b.nc"),
+    ]
+    emit_reference_tree(refs, tmp_path, data_root_url="s3://ai-mip")
+    era5 = yaml.safe_load((tmp_path / "observations" / "ERA5" / "catalog.yaml").read_text())
+    assert set(era5["sources"]) == {"mon_tas", "mon_tas_1"}
+
+
+def test_emit_reference_tree_intake_navigation(tmp_path: Path) -> None:
+    refs = [
+        _ref_facets(variable_id="tas", raw_path="/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/ERA5/mon/foo.nc"),
+        _ref_facets(
+            source_id="GPCP-SG", variable_id="pr",
+            raw_path="/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/GPCP-SG/x.nc",
+        ),
+    ]
+    emit_reference_tree(refs, tmp_path, data_root_url="s3://ai-mip")
+    cat = intake.open_catalog(str(tmp_path / "observations" / "catalog.yaml"))
+    assert sorted(cat) == ["ERA5", "GPCP-SG"]
+    # Drill into ERA5; each leaf is a NetCDFSource (we don't open it — that'd hit s3)
+    era5 = cat["ERA5"]
+    assert "mon_tas" in list(era5)
+    leaf = era5["mon_tas"]
+    assert isinstance(leaf, intake_xarray.NetCDFSource)
+
+
+@pytest.mark.slow
+def test_emit_reference_tree_real_mirror(mirror_root: Path, tmp_path: Path) -> None:
+    """Live mirror -> reference catalog -> open one ERA5 file via the catalog."""
+    from aimip_catalog.facets import parse_reference_path
+    from aimip_catalog.scan import scan_mirror
+
+    refs = scan_mirror(mirror_root, parser=parse_reference_path)
+    counts = emit_reference_tree(
+        refs, tmp_path, data_root_url=f"file://{mirror_root}"
+    )
+    assert counts["leaf"] == 2  # ERA5 + GPCP-SG
+    cat = intake.open_catalog(str(tmp_path / "observations" / "catalog.yaml"))
+    era5 = cat["ERA5"]
+    # Pick the first variable; load via intake_xarray.NetCDFSource and verify it's a Dataset
+    first_name = sorted(era5)[0]
+    ds = era5[first_name].to_dask()
+    import xarray as xr
+    assert isinstance(ds, xr.Dataset)
+    assert len(ds.data_vars) >= 1
 
 
 @pytest.mark.slow
