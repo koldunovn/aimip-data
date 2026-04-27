@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aimip-intake-icechunk"
+version = "0.1.0.dev0"
+description = "Classic-Intake driver for icechunk virtual stores; AIMIP-friendly defaults but reusable."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "AIMIP catalog contributors" }]
+keywords = ["intake", "icechunk", "zarr", "xarray", "virtualizarr", "cmip6", "aimip"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Atmospheric Science",
+]
+dependencies = [
+    "icechunk>=2",
+    "intake>=2",
+    "xarray",
+    "zarr>=3",
+]
+
+[project.urls]
+Homepage = "https://github.com/koldunovn/aimip-data"
+Issues = "https://github.com/koldunovn/aimip-data/issues"
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
