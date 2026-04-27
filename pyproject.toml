@@ -22,7 +22,7 @@ aimip-build = "aimip_catalog.cli:main"
 where = ["src"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "packages/aimip-intake-icechunk/tests"]
 markers = [
     "slow: tests that walk the full local mirror or build real icechunk stores; opt in with --runslow",
 ]
