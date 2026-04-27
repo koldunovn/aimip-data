@@ -3,8 +3,11 @@
 # submit_build_full_catalog.sh — submit build_full_catalog.sh to SLURM
 #
 # Wraps the per-institution build loop in a SLURM job. The build is
-# single-process serial (~95–100 minutes cold), so we use the shared
-# partition with a small CPU + memory ask rather than an exclusive node.
+# single-process serial. With Phase 2C's load+rechunk retry,
+# ZEP003-affected groups (Ai2 day, Google day, ArchesWeather Gen-V2
+# aimip-era5-p2k day — ~53 groups) take ~1–2 min each instead of failing,
+# so total cold walltime is ~3 hours. We use the shared partition with a
+# small CPU + memory ask rather than an exclusive node.
 # Resubmits are safe: build_full_catalog.sh passes --resume by default.
 #
 # Usage:
@@ -16,7 +19,7 @@
 #
 # Env overrides:
 #   PARTITION       SLURM partition (default: shared)
-#   TIME_LIMIT      walltime (default: 02:30:00; 95-100 min run + buffer)
+#   TIME_LIMIT      walltime (default: 04:00:00; ~3 h cold run + buffer)
 #   CPUS_PER_TASK   logical CPUs (default: 4 — dask workers + h5py threads)
 #   MEM             memory request (default: 16G)
 #   ACCOUNT         SLURM account (default: ab0995)
@@ -29,7 +32,7 @@ set -euo pipefail
 
 # --- Config -----------------------------------------------------------------
 PARTITION="${PARTITION:-shared}"
-TIME_LIMIT="${TIME_LIMIT:-02:30:00}"
+TIME_LIMIT="${TIME_LIMIT:-04:00:00}"
 CPUS_PER_TASK="${CPUS_PER_TASK:-4}"
 MEM="${MEM:-16G}"
 ACCOUNT="${ACCOUNT:-ab0995}"

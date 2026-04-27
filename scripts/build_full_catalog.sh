@@ -5,7 +5,10 @@
 # aimip_catalog.cli.is_valid_resume).
 #
 # Cold-build estimate (no resume, all 239 AI stores + 39 reference files):
-# ~95–100 minutes on a node with normal S3 access to s3.eu-dkrz-1.dkrz.cloud.
+# ~3 hours on a node with normal S3 access to s3.eu-dkrz-1.dkrz.cloud.
+# Of that, ~95 min for the bulk of fully-virtual groups + ~60-90 min for
+# the ~53 ZEP003-affected groups (Ai2 day, Google day, etc.) that
+# Phase 2C builds via load+rechunk (uses dask, takes ~1-2 min/group).
 # Re-runs after `mc mirror` are typically minutes (only changed groups rebuild).
 #
 # Usage:
