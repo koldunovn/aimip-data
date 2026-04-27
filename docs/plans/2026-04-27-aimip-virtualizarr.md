@@ -332,10 +332,10 @@ For ~39 small files, virtualization is over-engineering. Use stock `intake_xarra
 - Create: `/home/a/a270088/PYTHON/aimip-data/docs/usage.md`
 - Create: `/home/a/a270088/PYTHON/aimip-data/docs/known_limitations.md`
 
-- [ ] expand `README.md`: project goal, link to `docs/usage.md`, link to this plan, install instructions (`mamba env create -f environment.yml && pip install -e .`), one-line catalog-open example
-- [ ] write `docs/usage.md`: classic-intake hierarchy, navigating to a store, what each DRS level means, how to load a single variable, how to load a whole group
-- [ ] write `docs/known_limitations.md`: contiguous HDF5 chunking → full-array reads on partial slices; heterogeneous grids → no cross-grid concat; experiment-name normalisation diverges from raw S3 paths (catalog is the source of truth for facets); ArchesWeather V2's missing version segment; rebuild required when raw data changes
-- [ ] no tests required for this task
+- [x] expanded `README.md`: project goal, dual-format pitch, quickstart for both leaves, reference catalog example, build-it-yourself developer block, links to docs and plan.
+- [x] wrote `docs/usage.md`: full DRS navigation example, leaf metadata schema, provenance attrs, required reader-side dependency matrix per leaf type, one-liner code for opening either leaf without intake.
+- [x] wrote `docs/known_limitations.md`: contiguous HDF5 chunking, no cross-grid concat, ArchesWeather V2 `vNoversion`, ArchesWeatherGen-V2 nested compound experiments (`aimip-era5-p2k`), multi-version dedupe (390 chunks affected), `aimip-{2,4}k → aimip-p{2,4}k` normalization, NVIDIA path cruft, DLESyM source doubling, scalar `crs` missing-from-parquet caveat, the parquet→JSON pivot rationale (full version-stack error signatures preserved), S3 sync inconsistency window, no-surgical-incremental-updates, update-workflow runbook, MPI-M exclusion.
+- [x] no tests required for this task. Fast suite still green: 78 pass, 23 skipped (slow).
 
 ### Task 12: Verify acceptance criteria
 
