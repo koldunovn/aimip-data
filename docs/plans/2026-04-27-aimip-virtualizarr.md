@@ -275,27 +275,35 @@ Single-process serial v1. Parallelism (`--workers`) and hierarchical filtering d
 - Modify: `/home/a/a270088/PYTHON/aimip-data/pyproject.toml` (wire `aimip-build = "aimip_catalog.cli:main"` console_script)
 
 **CLI flags (v1, intentionally minimal):**
-- [ ] `--mirror-root PATH` (default `/work/ab0995/a270088/AIMIP/minio_copy/ai-mip`)
-- [ ] `--catalog-root PATH` (default `/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/catalog`)
-- [ ] `--store-url-root URL` (default `file://<catalog-root>`; for the production re-emit pass `s3://ai-mip/catalog`)
-- [ ] `--scope {ai,reference}` (no `both` in v1 — run twice)
-- [ ] `--filter INST` (single institution_id only — no hierarchical parsing in v1)
-- [ ] `--resume` (skip already-built valid stores)
-- [ ] `--dry-run` (print planned actions + group counts, no I/O)
-- [ ] `--emit-only` (skip the build step entirely; only re-emit YAMLs from existing stores — used for the production-URL re-emit pass)
+- [x] `--mirror-root PATH` (default `/work/ab0995/a270088/AIMIP/minio_copy/ai-mip`)
+- [x] `--catalog-root PATH` (default `/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/catalog`)
+- [x] `--store-url-root URL` (default `file://<catalog-root>`; for the production re-emit pass `s3://ai-mip/catalog`)
+- [x] `--scope {ai,reference}` (no `both` in v1; reference returns exit 2 until Task 10)
+- [x] `--filter INST` (single institution_id only)
+- [x] `--resume` (skip already-built valid stores)
+- [x] `--dry-run` (print planned actions + group counts, no I/O)
+- [x] `--emit-only` (skip build, only re-emit YAMLs from existing stores)
+- [x] `--formats icechunk,json` (subset selector for which formats to emit)
 
 **Behavior:**
-- [ ] startup: warn loudly if `AWS_ACCESS_KEY_ID` or `AWS_SECRET_ACCESS_KEY` is set in the env (build expects anonymous reads)
-- [ ] iterate `groups = group_by_store(scan_mirror(mirror_root))`, optionally filtered to one institution
-- [ ] for each group, wrap `build_one_store(...)` in `try/except Exception as e` — log full traceback to `<catalog_root>/_build_log.jsonl` with `{store_key, files_count, t_start, t_end, status, error_type?, error_message?, traceback?}` and **continue**. One bad group must not abort the run.
-- [ ] **`--resume` validity definition** for skipping a group: the dest dir exists AND `icechunk.Repository.open(storage)` succeeds AND the latest commit on `main` has message starting with `build:` AND `_build_log.jsonl` contains a `status="succeeded"` entry whose `store_key` matches AND the entry's `t_end` is newer than the latest source-file `mtime`. Anything else → rebuild.
-- [ ] after the build loop, call `emit_tree` with **only the succeeded groups** (drop failed ones from the YAML tree; they remain in `_build_log.jsonl` for inspection).
-- [ ] print summary at end: total/succeeded/skipped/failed counts. Exit 0 if succeeded == total, exit 1 if any failed.
+- [x] startup: warn loudly if `AWS_*` env vars are set (build expects anonymous reads)
+- [x] iterate `groups = group_by_store(scan_mirror(mirror_root))`, optionally filtered to one institution
+- [x] for each group, `build_one_logged(...)` wraps `build_one_store` in `try/except Exception` → log full traceback to `<catalog_root>/_build_log.jsonl` with `{store_key, files_count, t_start, t_end, status, paths?, error_type?, error_message?, traceback?}`. Returns `"succeeded"`/`"failed"`; never raises.
+- [x] **`is_valid_resume(...)` (4-condition check):** the dest dir exists AND non-empty AND `icechunk.Repository.open(storage)` succeeds AND latest commit on `main` starts with `"build:"` AND `_build_log.jsonl` has `status="succeeded"` for the key AND `t_end` newer than every source-file `mtime`. Any condition false → rebuild.
+- [x] after the loop, `emit_tree` runs over **only the succeeded keys** (failed ones are absent from the YAMLs but remain in the log for inspection).
+- [x] summary at end: total/succeeded/skipped/failed counts. Exit 0 if no failures, exit 1 if any.
+- [x] `pyproject.toml` already wired the `aimip-build` console_script back in Task 1; verified `mamba run -n aimip-virt aimip-build --help` works.
 
-**Tests:**
-- [ ] in `tests/test_cli.py`, write a fast (non-slow) test invoking the CLI in-process with `--filter NVIDIA --scope ai --dry-run --catalog-root /tmp/aimip_dryrun`. Assert the printed plan lists the expected group count for cBottle-1-3, exit code 0, no files written.
-- [ ] write a small unit test for the `--resume` validity check function with a stub icechunk repo + log entry; assert it returns True/False correctly across the four conditions.
-- [ ] no full-run test in CI — full execution is a Post-Completion manual run.
+**Tests (10 total in `tests/test_cli.py`):**
+- [x] fast: `--dry-run --filter NVIDIA` against the live mirror prints the right plan (14 stores / 326 files, matching Task 4's numbers); no files written; exit 0
+- [x] fast: `--filter NoSuchInstitution` returns exit 1 with a clear stderr message
+- [x] fast: `--scope reference` returns exit 2 with a "v1 doesn't support" message (until Task 10)
+- [x] fast: `--formats parquet,bogus` returns exit 2
+- [x] fast: `build_one_logged` records a failure (with traceback) and returns `"failed"` rather than raising when the build hits a bogus path
+- [x] fast: `is_valid_resume` returns False if dest missing, False if no log entry, False if log says failed
+- [x] slow: after a real build, `is_valid_resume` returns True with a fresh log entry; returns False if the log claims `t_end="1970-01-01"` while source files are recent
+- [x] run `pytest tests/test_cli.py --runslow -q` — passed (10/10).
+- [x] full repo `--runslow`: **95 pass in 2:23**.
 
 **Not in v1** (➕ follow-ups if needed):
 - `--workers N` with ProcessPoolExecutor — first profile the serial run; only add if too slow.
