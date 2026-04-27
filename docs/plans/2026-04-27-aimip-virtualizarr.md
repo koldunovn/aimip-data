@@ -230,21 +230,26 @@ The biggest unknown in the plan is buried here: can VirtualiZarr emit references
 - Create: `/home/a/a270088/PYTHON/aimip-data/src/aimip_catalog/yaml_tree.py`
 - Create: `/home/a/a270088/PYTHON/aimip-data/tests/test_yaml_tree.py`
 
-- [ ] implement `emit_tree(groups: dict[StoreKey, list[Facets]], catalog_root: Path, store_root: str) -> None`. `catalog_root` is the local dir where YAMLs land; `store_root` is the URL prefix for store paths inside YAMLs (e.g. `s3://ai-mip/catalog/CMIP6/AIMIP/` for production, or a `file://` URL for local validation).
-- [ ] tree shape (one YAML per intermediate node):
+- [x] implement `emit_tree(groups: dict[StoreKey, list[Facets]], catalog_root: Path, store_root: str) -> dict[str, int]`. `catalog_root` is the local dir where YAMLs land; `store_root` is the URL prefix for store paths inside leaf YAMLs (e.g. `s3://ai-mip/catalog` for production, or `file:///work/.../catalog` for local validation). Returns counts ``{intermediate, leaf, total}``. Idempotent on re-emission.
+- [x] tree shape (one YAML per intermediate node):
   - `<catalog_root>/CMIP6/catalog.yaml` → `sources.AIMIP` is a `catalog` driver pointing at `AIMIP/catalog.yaml`
   - `<catalog_root>/CMIP6/AIMIP/catalog.yaml` → one `sources.<institution_id>` per institution, each pointing at `<institution_id>/catalog.yaml`
   - … recurse through `source_id`, `experiment_id`, `variant_label`, `table_id`
   - `<catalog_root>/CMIP6/AIMIP/<inst>/<src>/<exp>/<var>/<tab>/catalog.yaml` → **two leaves per grid**:
     - `sources.<grid>` (default): `driver: intake_xarray.ZarrSource`, `args.urlpath: reference://`, `args.backend_kwargs.storage_options: {fo: "{store_root}/<inst>/<src>/<exp>/<var>/<tab>/<grid>.json", target_protocol: file, target_options: {asynchronous: true}, remote_protocol: s3, remote_options: {anon: true, endpoint_url: "https://s3.eu-dkrz-1.dkrz.cloud", asynchronous: true}, asynchronous: true}`, `args.backend_kwargs.consolidated: false`. Stock-tools-compatible — no `aimip_catalog` install needed. (The `asynchronous: true` propagation at every level is required to keep the s3-backed `ReferenceFileSystem` consistent — verified during the Task 6 dual-format spike.)
     - `sources.<grid>_icechunk` (alternate): `driver: aimip_catalog.intake_icechunk.IcechunkSource`, `args.urlpath: "{store_root}/<inst>/<src>/<exp>/<var>/<tab>/<grid>/"`. Native Zarr v3, transactional. Requires the driver package.
-- [ ] include a small auto-derived description / metadata block on each leaf — never hand-curated. Fields: sorted `variable_id` list, `time_range = (min(start), max(end))` across all source files, `source_files_count`, `version` (e.g. `vNoversion` for ArchesWeather V2). Drawn directly from the groups dict.
-- [ ] write `test_yaml_tree.py`:
-  - [ ] given a small synthetic groups dict (3 leaves across 2 institutions), emit_tree produces the right files at the right paths
-  - [ ] each emitted YAML is loadable by `intake.open_catalog`
-  - [ ] navigating from root to a leaf via `cat['CMIP6']['AIMIP'][...]` returns the expected `IcechunkSource` instance
-  - [ ] re-running emit_tree is idempotent (overwrites cleanly, doesn't duplicate entries)
-- [ ] run `pytest tests/test_yaml_tree.py -q` — must pass before Task 8
+- [x] include a small auto-derived description / metadata block on each leaf — never hand-curated. Fields: sorted `variable_id` list, `time_range = (min(start), max(end))` across all source files, `source_files_count`, `version` (e.g. `vNoversion` for ArchesWeather V2 or `mixed` if a group spans multiple post-dedupe versions). Drawn directly from the groups dict. Also includes the canonical CMIP6 facet fields (`mip_era, activity_id, institution_id, source_id, experiment_id, variant_label, table_id, grid_label`) so users can tell at a glance what they're looking at without opening the underlying store.
+- [x] write `test_yaml_tree.py` — 8 tests:
+  - synthetic groups → expected file structure (CMIP6/, AIMIP/, per-institution dirs, leaf table catalog.yamls)
+  - leaf YAMLs have two sources per grid (`<grid>` kerchunk + `<grid>_icechunk` IcechunkSource), with correct drivers and `fo`/`urlpath` URLs
+  - leaf metadata is auto-derived (variables sorted, time_range, version, source_files_count, all 8 CMIP6 facet fields)
+  - `intake.open_catalog` navigation returns correctly-typed sources (`intake_xarray.xzarr.ZarrSource` for kerchunk, `IcechunkSource` for icechunk)
+  - idempotent: re-emitting with same args produces byte-identical YAMLs
+  - `s3://` store_root switches `target_protocol` to `s3` with DKRZ endpoint + anon
+  - intermediate YAMLs use `{{ CATALOG_DIR }}` template + `intake.catalog.local.YAMLFileCatalog` driver
+  - **slow integration**: builds the live POC group, emits a single-leaf tree pointing at it, navigates via `cat['AIMIP']['NVIDIA']['cBottle-1-3']['aimip']['r1i1p4f1']['Amon']['gn']`, verifies BOTH leaves (`gn` kerchunk + `gn_icechunk`) open as Datasets and return matching numeric values
+- [x] **Important fix during implementation:** the dotted import path for the kerchunk leaf is `intake_xarray.xzarr.ZarrSource`, not `intake_xarray.ZarrSource` — the class isn't re-exported at the top level in intake-xarray 2.0.0. Documented in code; would otherwise blow up at `intake.open_catalog` time, not at emit time.
+- [x] run `pytest tests/test_yaml_tree.py --runslow -q` — passed (8/8). Whole repo `--runslow`: **84 pass in 1:45**.
 
 ### Task 8: End-to-end POC validation
 
