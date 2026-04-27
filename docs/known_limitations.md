@@ -8,29 +8,59 @@ Many AIMIP source NetCDFs are written with HDF5 `contiguous` storage (no interna
 
 We don't rewrite the data (raw archive is sacred), and the per-store provenance attrs let you tell at a glance: variables with `chunks=contiguous` in the underlying NetCDF will appear as 1-chunk virtual arrays. Cost is bandwidth, not correctness.
 
-## ZEP003 (variable-length chunks): some `day` groups can't be concat'd
+## ZEP003 (variable-length chunks) and the load+rechunk retry
 
-Providers whose `day` files are stored with HDF5 `contiguous` chunking *and*
-split into per-year files of differing time extent run into a hard
-zarr-python limitation: each file becomes one chunk of size = its own time
-dimension, so concatenating yields chunks of different shapes — exactly
-what [ZEP003 (Variable-length Chunks)](https://zarr.dev/zeps/draft/ZEP0003.html)
-exists to address. Until ZEP003 is stable in zarr-python:
+**The problem.** Providers whose multi-file `day` data has files of
+differing time extents (e.g. one ~15-month spin-up + per-year files of
+365/366 days) hit a hard zarr-python limitation: virtual chunks have
+different shapes along the concat axis, but the zarr spec requires all
+chunks to be the same size. [ZEP003 (Variable-Length Chunks)](https://zarr.dev/zeps/draft/ZEP0003.html)
+is the spec change that would relax this; not yet stable in zarr-python.
 
-- **Ai2 `day`** (60 stores) and **DLESyM `day`** (likely all 30 stores) use
-  contiguous storage *and* have one ~15-month "spin-up" file followed by
-  per-year files (457 vs 365 vs 366 days). All `day`-group concats fail.
-- **`build_virtual_group` catches per-variable concat errors** and drops
-  the variable (logging which); if every variable in the group fails, the
-  whole group is logged as failed in `_build_log.jsonl` and excluded from
-  the catalog tree.
-- The corresponding `Amon` groups (and all groups for providers with
-  proper internal chunks — Google, ArchesWeather, NVIDIA, UMD-PARETO) are
-  unaffected.
+Affected on the live mirror (verified 2026-04-27):
+- **Ai2 `day`** (60 stores): contiguous HDF5 storage + variable file lengths
+- **Google `day`** (most of 60 stores): chunk-time=12 doesn't divide
+  457/365/366 evenly, so the last chunk in each file is a different size
+- **ArchesWeather Gen-V2 `aimip-era5-p2k` `day`** (1 store): plus a
+  separate `xr.merge` time-coord mismatch
 
-When ZEP003 lands or affected providers republish with proper chunks,
-nothing here needs to change — those groups will simply start succeeding
-on the next `--resume` run.
+`Amon` groups are unaffected (one file per variable, no concat). DLESyM
+`day` succeeds (each variable has only one file). ArchesWeather V2 / Gen
+`day` succeeds because internal chunks are size-1 along time (uniform
+across files).
+
+**The fix (Phase 2C, automatic).** `build_virtual_group` catches the
+"inconsistent chunk shapes" error per-variable and **retries with the
+data variable promoted to `loadable_variables`** -- VirtualiZarr's own
+[FAQ-recommended workaround](https://virtualizarr.readthedocs.io/en/stable/faq.html).
+The variable is read into memory (or dask), `xr.concat` succeeds, and
+the persist step writes that variable as **real zarr chunks** rather
+than virtual references. Other variables in the same group remain
+virtual.
+
+Each store records which variables were promoted in the
+`aimip_loaded_variables` global attribute. `aimip_dropped_variables`
+records anything that failed both the virtual and load+rechunk attempts.
+
+**Cost.** The promoted variables are no longer zero-copy:
+
+- icechunk store grows by roughly the raw size of the loaded variables
+  (zstd-compressed). Measured on Ai2 `day / r1i1p1f1 / gn`: 9.2 GB store
+  vs 8.3 GB raw, **1.11x**.
+- The kerchunk JSON sidecar for fully-loaded groups is **larger than the
+  raw data** (1.3-1.4x) because it base64-encodes the inlined values.
+  Recommend the `<grid>_icechunk` leaf for ZEP003-affected groups; the
+  `<grid>` (kerchunk JSON) leaf still works but reads are slower and the
+  catalog metadata is heavy.
+
+Across the affected ~52 groups, the icechunk-side cost is roughly
+50-100 GB of duplicated data. Build time per affected group: 1-2
+minutes.
+
+**When ZEP003 lands** (or affected providers republish with proper
+uniform chunks), the retry path stops triggering on the next `--resume`
+run; affected groups go back to fully-virtual references and shed the
+duplicated bytes. No code change needed.
 
 ## No cross-grid concatenation
 

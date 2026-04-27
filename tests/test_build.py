@@ -152,7 +152,7 @@ def test_build_virtual_group_drops_unreadable_files(
         time_range=real.time_range,
         raw_path=bogus_local_path,
     )
-    _, dropped = build_virtual_group([real, bogus])
+    _, dropped, _loaded = build_virtual_group([real, bogus])
     assert dropped == ["NONEXISTENT_VAR"]
 
 
@@ -162,7 +162,7 @@ def test_dump_kerchunk_sidecar_writes_json(poc_files: list[Facets], tmp_path: Pa
     import json
 
     # Use just two files for speed — full POC group writes a 1.6 MB sidecar.
-    vds, _ = build_virtual_group(poc_files[:2])
+    vds, _dropped, _loaded = build_virtual_group(poc_files[:2])
     out = dump_kerchunk_sidecar(vds, tmp_path)
     assert out.exists() and out.suffix == ".json"
 
