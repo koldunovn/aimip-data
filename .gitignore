@@ -23,6 +23,9 @@ notebooks/scratch/
 # POC scratch outputs (live under /tmp by convention; ignored if anyone runs from repo root)
 /tmp/aimip_poc/
 
+# SLURM logs
+scripts/logs/
+
 # Editor / OS noise
 .vscode/
 .idea/
