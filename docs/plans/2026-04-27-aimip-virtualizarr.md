@@ -339,19 +339,19 @@ For ~39 small files, virtualization is over-engineering. Use stock `intake_xarra
 
 ### Task 12: Verify acceptance criteria
 
-- [ ] verify all Overview requirements implemented:
-  - [ ] icechunk stores per `(source_id, experiment_id, variant_label, table_id, grid_label)` (Task 5/9)
-  - [ ] classic intake hierarchical YAMLs (Task 7)
-  - [ ] `cat['CMIP6']['AIMIP'][...].to_dask()` returns multi-variable Dataset (Task 8 e2e test)
-  - [ ] coords/bounds baked, data variables virtual (Task 5)
-  - [ ] references point at `s3://ai-mip/...` (verified by Task 5's chunk-manifest assertion + Task 8 e2e check)
-  - [ ] provenance attrs (`aimip_build_timestamp`, `aimip_*_version`, etc.) present on each store (Task 5)
-  - [ ] reference catalog separate root, navigable (Task 10)
-  - [ ] facet normalisation rules applied (Task 3)
-  - [ ] no writes to raw S3 data (grep build code for any non-`anon=True` s3 write call; should find none)
-- [ ] run full test suite: `mamba run -n aimip-virt pytest --runslow -q`
-- [ ] verify on a fresh shell: `mamba activate aimip-virt && python scripts/poc_end_to_end.py`
-- [ ] no e2e UI tests apply (no UI)
+- [x] verify all Overview requirements implemented:
+  - [x] **icechunk stores per `(source_id, experiment_id, variant_label, table_id, grid_label)`** — Task 5 build module produces them; Task 4 grouping confirmed 239 distinct StoreKeys on the live mirror; integration tests in `test_build.py` verify a real cBottle Amon group builds, opens, and round-trips a value.
+  - [x] **classic intake hierarchical YAMLs** — Task 7 emit_tree generates 250+ YAMLs (one per intermediate node + one leaf per `(institution, source, exp, variant, table)` group with two `<grid>`/`<grid>_icechunk` sources each); 8 tests in `test_yaml_tree.py` verify structure, navigation, idempotency, and end-to-end open via real intake.
+  - [x] **`cat['CMIP6']['AIMIP'][...].to_dask()` returns multi-variable Dataset** — `tests/test_end_to_end.py::test_poc_end_to_end_full_pipeline` walks the full `scripts/poc_end_to_end.py` flow inside pytest; both leaf types return Datasets with the expected variables and matching numeric values.
+  - [x] **coords/bounds baked, data variables virtual** — `coords_to_load` auto-detects (everything except the `data_variable`); slow `test_poc_store_size_is_metadata_only` asserts the icechunk store is < 10 MiB despite a multi-GB virtual dataset; `test_poc_store_chunk_manifest_uses_s3_urls` verifies the registered virtual chunk container.
+  - [x] **references point at `s3://ai-mip/...`** — Task 5's spike confirmed the manifest naturally contains s3 URLs (no rewriting); slow tests assert this; Task 5's `_assert_anonymous_env` warns at startup if AWS creds are present.
+  - [x] **provenance attrs present** — `aimip_build_timestamp`, `aimip_source_files_count`, `aimip_dropped_variables`, `aimip_virtualizarr_version`, `aimip_icechunk_version`, `aimip_catalog_version`, `aimip_store_key` all baked into every store; verified in `test_poc_store_opens_with_expected_structure` and `test_poc_json_roundtrip`.
+  - [x] **reference catalog separate root, navigable** — Task 10 emit_reference_tree emits `observations/{ERA5,GPCP-SG}/catalog.yaml`; live test loads one ERA5 file via the catalog and asserts xarray Dataset.
+  - [x] **facet normalisation rules applied** — 35 tests in `test_facets.py` cover `aimip-{2,4}k → aimip-p{2,4}k`, NVIDIA path cruft, DLESyM doubling, ArchesWeather V2 `vNoversion`, ArchesWeatherGen-V2 nested compound experiments. Live mirror parses 3833 AI files + 39 reference files cleanly with only MPI-M's 50 files excluded by design.
+  - [x] **no writes to raw S3 data** — audited `src/aimip_catalog/`: only `skip_signature=True` (obstore) and `anonymous=True` (icechunk) appear; the only mentions of `AWS_ACCESS_KEY_ID` etc. are inside the credential-leak-warning checks. No code path can authenticate to S3 with credentials.
+- [x] run full test suite: `mamba run -n aimip-virt pytest --runslow` — **101 pass in 3:08** (35 facets + 19 scan + 12 build + 11 intake_icechunk + 13 yaml_tree + 10 cli + 1 end-to-end).
+- [x] verify on a fresh shell: `mamba run -n aimip-virt aimip-build --help` works; `mamba run -n aimip-virt aimip-build --filter NVIDIA --dry-run` reports the expected 14 stores / 326 files; `mamba run -n aimip-virt aimip-build --scope reference --dry-run` reports 38 ERA5 + 1 GPCP-SG.
+- [x] no e2e UI tests apply (no UI).
 
 ### Task 13: [Final] Update plan + move
 
