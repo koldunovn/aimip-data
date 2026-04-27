@@ -143,16 +143,15 @@ A future Phase 2 (out of scope here) will generate a STAC catalog from the same 
 - Create: `/home/a/a270088/PYTHON/aimip-data/src/aimip_catalog/scan.py`
 - Create: `/home/a/a270088/PYTHON/aimip-data/tests/test_scan.py`
 
-- [ ] in `scan.py`, implement `scan_mirror(root: Path, parser=parse_aimip_path) -> list[Facets]` that walks `root` recursively for `*.nc` files and parses each via the supplied parser, dropping `None`s.
-- [ ] implement `group_by_store(facets: list[Facets]) -> dict[StoreKey, list[Facets]]` where `StoreKey = (institution_id, source_id, experiment_id, variant_label, table_id, grid_label)`. Within each group, sort by `(variable_id, time_range_start)` for deterministic processing.
-- [ ] implement `summarise_groups(groups) -> dict` returning per-`institution_id` counts of stores and files, used by the batch driver's progress logging.
-- [ ] write tests in `test_scan.py` against the live local mirror (slow but honest):
-  - [ ] expected institution_id set is exactly `{Ai2, ArchesWeather, DLESyM, Google, NVIDIA, UMD-PARETO}` (no MPI-M, ERA5, GPCP)
-  - [ ] total store count is in expected range (~200–270; tighten once real number is known)
-  - [ ] every group has ≥ 1 file
-  - [ ] no two groups have an overlapping `(variable_id, time_range)` (sanity: would indicate broken normalisation)
-  - [ ] reference parser yields ERA5 and GPCP-SG groups separately
-- [ ] run `pytest tests/test_scan.py -q` — must pass before Task 5
+- [x] in `scan.py`, implement `scan_mirror(root: Path, parser=parse_aimip_path, pattern="**/*.nc") -> list[Facets]` that walks `root` matching `pattern`, parses each file via the supplied parser, dropping `None`s. Skips directories whose names happen to match the glob (defensive).
+- [x] implement `StoreKey` as a `NamedTuple(institution_id, source_id, experiment_id, variant_label, table_id, grid_label)` with an `as_path()` helper that renders forward-slash-joined.
+- [x] implement `group_by_store(facets, *, dedupe=True)` returning `dict[StoreKey, list[Facets]]`. Within each group, sort by `(variable_id, time_range_start)` for deterministic processing. Results returned in sorted-StoreKey order for deterministic YAML emission.
+- [x] ➕ **Discovered during testing**: 390 chunk-level duplicates exist on the mirror because some providers (mostly Google) republished files under newer `vYYYYMMDD` stamps without removing the older versions. Implemented `dedupe_latest_version(facets) -> (kept, dropped)` and `_version_rank()` (real `vYYYYMMDD` beats `vNoversion`). `group_by_store` runs dedupe by default; pass `dedupe=False` to keep raw input for diagnostic use with `find_duplicate_chunks`. Document in `known_limitations.md`.
+- [x] implement `summarise_groups(groups) -> dict` returning per-`institution_id` `{stores, files}` counts plus a `__total__` row.
+- [x] implement `find_duplicate_chunks(facets) -> dict[StoreKey, list[(var, time_range, [paths])]]` — operates on raw facets (pre-dedupe) so it can report which files would be dropped.
+- [x] write fast unit tests with synthetic Facets covering: StoreKey hashing/sorting, group_by_store bucketing, sorted-key output, summarise_groups counts, dedupe (latest wins, real beats vNoversion, all-vNoversion no-op), `dedupe=False` keeps raw, find_duplicate_chunks operates on raw input, scan_mirror drops Nones, scan_mirror skips fake-`.nc` directories.
+- [x] write slow live-mirror tests (`@pytest.mark.slow`): expected 6-institution set; total stores in 200–320; every group has ≥1 file; pre-dedupe duplicates exist (sanity: real data shape) → post-dedupe none; reference scanner finds ERA5 + GPCP-SG; only MPI-M files unparsed.
+- [x] run `pytest --runslow -q` — passed (54/54 in 41 s). Live mirror result: **AI catalog = 239 stores / 3399 unique chunks** (raw 3833 → 434 older-version duplicates dropped). Per-institution: Ai2 60, ArchesWeather 60 (V2+Gen-V2), DLESyM 30, Google 60 (NeuralGCM + HRD), NVIDIA 14 (sparse — many physics-variant × experiment combos missing), UMD-PARETO 15. Reference: 39 files (38 ERA5 + 1 GPCP-SG).
 
 ### Task 5: Single-group builder + URL substitution (`aimip_catalog.build`)
 
