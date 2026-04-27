@@ -128,7 +128,7 @@ Two future phases (out of scope here):
 - [x] editable-install the package: `mamba run -n aimip-virt pip install -e .`
 - [x] smoke test: imports of all 16 key packages succeeded; `aimip_catalog.__version__ == '0.1.0.dev0'`.
 - [x] register kernel: `mamba run -n aimip-virt python -m ipykernel install --user --name aimip-virt --display-name 'aimip-virt'` → installed at `~/.local/share/jupyter/kernels/aimip-virt`.
-- [ ] note: if Task 6's prebuilt-driver search finds something, add it to `environment.yml` and run `mamba env update -f environment.yml -n aimip-virt`
+- [x] note: if Task 6's prebuilt-driver search finds something, add it to `environment.yml` and run `mamba env update -f environment.yml -n aimip-virt` (Task 6 confirmed no prebuilt exists; we ship our own ~130-line driver and queued the standalone PyPI split as Phase 2A)
 - [x] no tests required for this task
 
 ### Task 3: Facet parser & normalizer (`aimip_catalog.facets`)
@@ -355,10 +355,33 @@ For ~39 small files, virtualization is over-engineering. Use stock `intake_xarra
 
 ### Task 13: [Final] Update plan + move
 
-- [ ] update CLAUDE.md if any new conventions emerged (e.g. add IcechunkSource pattern note)
-- [ ] mark all checkboxes in this plan complete
-- [ ] `mkdir -p docs/plans/completed && git mv docs/plans/2026-04-27-aimip-virtualizarr.md docs/plans/completed/`
-- [ ] commit: `git add -A && git commit -m "docs(plan): complete AIMIP VirtualiZarr Phase 1"`
+- [x] update CLAUDE.md if any new conventions emerged — no project-level `CLAUDE.md` exists; conventions are captured in the per-module docstrings, this plan, and the assistant's memory files (`feedback_mamba_conda.md`, `project_aimip_dataset.md`, `project_kerchunk_parquet_bugs.md`).
+- [x] mark all checkboxes in this plan complete
+- [x] `mkdir -p docs/plans/completed && git mv docs/plans/2026-04-27-aimip-virtualizarr.md docs/plans/completed/`
+- [x] update `README.md` to point at the moved plan path
+- [x] commit: `git add -A && git commit -m "docs(plan): complete AIMIP VirtualiZarr Phase 1"`
+
+## Phase 1 — final results
+
+**14 commits on `main`. Working tree clean. 101 tests pass under `--runslow` in 3:08.**
+
+| Layer | Tests | Status |
+|---|---|---|
+| `aimip_catalog.facets` (CMIP6 DRS parser + normalisation + `to_s3_url`) | 35 | ✅ |
+| `aimip_catalog.scan` (mirror walker + StoreKey grouping + multi-version dedupe) | 19 | ✅ |
+| `aimip_catalog.build` (VirtualiZarr → icechunk + kerchunk JSON, dual-format) | 12 | ✅ |
+| `aimip_catalog.intake_icechunk` (`IcechunkSource` driver) | 11 | ✅ |
+| `aimip_catalog.yaml_tree` (hierarchical YAML + reference tree) | 13 | ✅ |
+| `aimip_catalog.cli` (`aimip-build` batch driver + resume) | 10 | ✅ |
+| `scripts.poc_end_to_end` integration | 1 | ✅ |
+| **Total** | **101** | |
+
+**Live mirror result:** 239 AI stores / 3399 unique chunks (after deduping 434 multi-version files) + 39 reference files. End-to-end value match verified across all three read paths (raw NetCDF, kerchunk JSON via `reference://`, icechunk via IcechunkSource).
+
+**Phase 2 follow-ups** captured in this plan's Post-Completion section:
+- 2A — split `IcechunkSource` into a standalone `aimip-intake-icechunk` PyPI/conda-forge package so consumers don't need the build-side machinery for the icechunk leaf.
+- 2B — STAC catalog generated from the same on-disk tree.
+- (➕ if needed) `--workers N` parallelism, hierarchical `--filter`, surgical incremental icechunk commits, dual-publish atomic S3 swap for catalog updates.
 
 ## Technical Details
 

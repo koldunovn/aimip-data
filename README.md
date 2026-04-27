@@ -62,4 +62,4 @@ mamba run -n aimip-virt aimip-build --scope reference --store-url-root s3://ai-m
 
 - [Usage guide](docs/usage.md) — full DRS hierarchy, both leaf types, more examples.
 - [Known limitations](docs/known_limitations.md) — chunking caveats, multi-version dedupe, the parquet→JSON pivot, update workflow.
-- [Phase 1 plan](docs/plans/2026-04-27-aimip-virtualizarr.md) — design history and decisions.
+- [Phase 1 plan](docs/plans/completed/2026-04-27-aimip-virtualizarr.md) — design history and decisions (completed).
