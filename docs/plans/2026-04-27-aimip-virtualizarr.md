@@ -1,0 +1,427 @@
+# AIMIP VirtualiZarr Catalog (Phase 1)
+
+## Overview
+
+Build a per-`(source_id, experiment_id, variant_label, table_id, grid_label)` virtual catalog of the AIMIP S3 archive (`s3://ai-mip/`, endpoint `https://s3.eu-dkrz-1.dkrz.cloud`, anonymous read) using **VirtualiZarr → icechunk**, exposed to users via **classic Intake** (hierarchical YAML tree) so that:
+
+```python
+import intake
+cat = intake.open_catalog(".../catalog/CMIP6/catalog.yaml")
+ds  = cat['CMIP6']['AIMIP']['NVIDIA']['cBottle-1-3']['aimip-p2k']['r1i1p1f1']['Amon']['gn'].to_dask()
+```
+
+returns a single `xarray.Dataset` with all variables of that group, where data variables are virtual references to the raw NetCDFs on S3 (zero-copy) and coordinate/bounds variables are baked into the icechunk store for fast metadata access.
+
+Two catalog roots:
+- **AI catalog** (~3833 source NetCDFs → ~255 icechunk stores): the AI-MIP model providers.
+- **Reference catalog** (~39 source NetCDFs → ~39 stores or stock NetCDF entries): ERA5 + GPCP-SG observations, sibling root.
+
+The raw S3 archive is read-only / sacred. **All naming/path standardisation lives in the catalog only**, never in the source files.
+
+A future Phase 2 (out of scope here) will generate a STAC catalog from the same on-disk tree.
+
+## Context (from discovery)
+
+**Working dir:** `/home/a/a270088/PYTHON/aimip-data` (currently empty, will be `git init`'d in Task 1).
+
+**Catalog destination (v1):** `/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/catalog/` — generate locally first; sync to `s3://ai-mip/catalog/` post-completion using a scoped write key restricted to the `catalog/` prefix.
+
+**Source archive layout (per-provider, from local mirror scan 2026-04-27):**
+
+| provider | source_id(s) | experiments | members | tables | path peculiarity |
+|---|---|---|---|---|---|
+| Ai2 | `ACE2-1-ERA5` (dir) / `ACE2-ERA5` (filename) | aimip / aimip-p2k / aimip-p4k | r1–r5 | Amon, day | dir vs filename name mismatch |
+| ArchesWeather | `ArchesWeather-V2`, `ArchesWeatherGen-V2` | aimip-p2k/p4k (V2); aimip-era5/p2k/p4k (Gen) | r1–r5 | Amon, day | no `version` segment |
+| DLESyM | `DLESyM` | aimip / p2k / p4k | r1–r5 | Amon, day | source dir doubled (`DLESyM/DLESyM/`) |
+| Google | `NeuralGCM`, `NeuralGCM-HRD` | aimip / p2k / p4k | r1–r5 | Amon, day | clean |
+| NVIDIA | `cBottle-1-3` | aimip / p2k / p4k | r1i1p[1-5]f1 | Amon, day | path cruft `NVIDIA/CMIP6/AIMIP/NVIDIA/`; physics variants |
+| UMD-PARETO | `MD-1p5` | aimip / **aimip-2k** / **aimip-4k** | r1–r5 | Amon | uses `2k`/`4k` instead of `p2k`/`p4k` |
+| ERA5 | – | – | – | – | flat dirs `ERA5/{mon,mon_1deg,day_1deg}/` ad-hoc filenames |
+| GPCP-SG | – | – | – | – | one obs file flat |
+
+**Excluded:** `MPI-M/MPI-ESM1-2-LR` (reference CMIP6 model, not an AIMIP submission).
+
+**Canonical CMIP6 DRS facets (verified against `/pool/data/CMIP6/data/CMIP/MIROC/MIROC-ES2H/historical/r1i1p4f2/Amon/...`):**
+`mip_era / activity_id / institution_id / source_id / experiment_id / variant_label / table_id / variable_id / grid_label / version / file.nc`
+
+**Normalisation rules** (catalog-only):
+- `aimip-2k → aimip-p2k`, `aimip-4k → aimip-p4k` (UMD-PARETO).
+- `source_id` cleaned: `cBottle-1-3` (not `CMIP6`); `ACE2-1-ERA5` (use dir form); strip doubled segment in DLESyM.
+- `institution_id` = the AIMIP "provider" directory name.
+- `frequency` is **not** a path facet; derive when needed (`Amon`→`mon`, `day`→`day`).
+
+**Heterogeneous grids stay in their own stores:** regular `lat/lon` (most), `face/height/width` (DLESyM healpix), unstructured `i` axis (NVIDIA cBottle), `model_layer` extra dim (Ai2). No cross-grid concat ever.
+
+**Chunking gotcha:** many files use HDF5 `contiguous` chunking — partial reads pull whole arrays. VirtualiZarr surfaces them as-is; no rewriting. README must call this out.
+
+**Tooling discovered:**
+- `mamba` 1.1.0 at `/work/ab0995/a270088/mambaforge` — activate via `source /work/ab0995/a270088/mambaforge/etc/profile.d/conda.sh`.
+- No prebuilt icechunk↔intake driver found (web search 2026-04-27); plan assumes we write a small `IcechunkSource` (~30 lines) and re-checks at implementation time.
+
+## Development Approach
+
+- **Testing approach: pragmatic with regression tests.** Unit tests for the testable surfaces (facet normalization, scanner grouping, IcechunkSource round-trip, YAML emitter); end-to-end smoke test for one POC store opened through the full classic-intake hierarchy. **Skip tests** for one-shot setup tasks (env creation, README writing, batch runs) where they'd add noise without catching real defects.
+- Complete each task fully before moving on; each task is independently runnable/testable.
+- **Critical: regression tests for facet normalization are required** — these encode the source-of-truth mapping from messy raw paths to canonical facets and must not silently regress.
+- **Critical: all tests must pass before starting next task.**
+- Each task may add tasks discovered mid-flight (`➕`) or blockers (`⚠️`).
+- Update this plan file when scope shifts.
+
+## Testing Strategy
+
+- **Unit tests:** required for every code-bearing task (`facets`, `scan`, `build`, `intake_icechunk`, `yaml_tree`). Cover both the success path and the messy-input cases that motivated the module (e.g. NVIDIA cruft, DLESyM doubling, `aimip-2k` normalisation).
+- **Integration / smoke test:** one end-to-end test that walks one POC group through `scan → build_one_store → emit YAML → intake.open_catalog → cat[...].to_dask()` and checks values match a direct NetCDF read.
+- **No e2e UI tests** — this project has no UI.
+- **Test runner:** `pytest`. Tests live under `tests/`. Default fast suite: `mamba run -n aimip-virt pytest -q`. Full suite (includes mirror walks): `mamba run -n aimip-virt pytest -q --runslow`.
+- **Slow-test discipline:** any test that walks the full local mirror (~3833 files) or builds an icechunk store from real data is marked `@pytest.mark.slow` and excluded by default. Implement the `--runslow` flag in `tests/conftest.py` (standard pytest pattern). Goal: default `pytest -q` finishes in <30 s; full `--runslow` is the pre-commit gate.
+- **Shared POC fixture:** `tests/conftest.py` exposes a session-scoped `poc_store` fixture that runs `build_one_store` once on the cBottle-1-3/aimip/r1i1p1f1/Amon/gn group and yields the icechunk store path. Tasks 5, 6, and 8's tests all reuse it so they're asserting against the same baseline.
+- **Fixtures:** point at the local mirror `/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/`. Tests that need a "tiny" group should use the smallest real group (e.g. one variable, one Amon file) rather than synthetic data — keeps the tests honest about real file layouts.
+
+## Progress Tracking
+
+- Mark completed items with `[x]` immediately when done.
+- New tasks discovered: prefix with `➕`.
+- Blockers: prefix with `⚠️`.
+- Update plan if implementation deviates from original scope.
+
+## What Goes Where
+
+- **Implementation Steps** (`[ ]` checkboxes): tasks completable inside this repo — code, tests, env file, YAML emitters, README updates.
+- **Post-Completion** (no checkboxes): the actual full-archive build run (~hours), the S3 sync, manual smoke test from a fresh shell.
+
+## Implementation Steps
+
+### Task 1: Bootstrap repo, .gitignore, package skeleton
+
+**Files:**
+- Create: `/home/a/a270088/PYTHON/aimip-data/.gitignore`
+- Create: `/home/a/a270088/PYTHON/aimip-data/README.md` (one-paragraph stub; full README is Task 11)
+- Create: `/home/a/a270088/PYTHON/aimip-data/pyproject.toml` (minimal — declares `aimip_catalog` as installable package so the IcechunkSource driver can be imported by intake YAMLs as `driver: aimip_catalog.intake_icechunk.IcechunkSource`)
+- Create: `/home/a/a270088/PYTHON/aimip-data/src/aimip_catalog/__init__.py`
+- Create: `/home/a/a270088/PYTHON/aimip-data/tests/__init__.py`
+- Create: `/home/a/a270088/PYTHON/aimip-data/tests/conftest.py` (defines `MIRROR_ROOT` fixture pointing at `/work/.../minio_copy/ai-mip/`)
+
+- [ ] `cd /home/a/a270088/PYTHON/aimip-data && git init -b main`
+- [ ] write `.gitignore` with one pattern per line: `.ipynb_checkpoints/`, `__pycache__/`, `*.pyc`, `.pytest_cache/`, `notebooks/scratch/` (NOT `notebooks/` — POC notebooks are committed with cleared outputs), `dist/`, `*.egg-info/`, `.venv/`, `/tmp/aimip_poc/`. The catalog output dir lives at `/work/.../catalog/`, outside this repo, so no exclusion needed.
+- [ ] write `pyproject.toml` declaring package `aimip_catalog` with src layout, build-backend `setuptools`, and a console_script stub for `aimip-build` (script wired in Task 9)
+- [ ] write a one-paragraph `README.md` linking to this plan
+- [ ] verify package importable: `python -c "import aimip_catalog"` (after editable install in Task 2)
+- [ ] no tests required for this task
+
+### Task 2: Fresh mamba env `aimip-virt` with pinned deps
+
+**Files:**
+- Create: `/home/a/a270088/PYTHON/aimip-data/environment.yml`
+
+- [ ] write `environment.yml` with name `aimip-virt`, `python=3.12`, channel `conda-forge`. Packages: `virtualizarr`, `icechunk`, `kerchunk`, `zarr>=3`, `xarray`, `dask`, `numpy`, `s3fs`, `fsspec`, `aiohttp`, `h5py`, `h5netcdf`, `netCDF4`, `intake>=2`, `intake-xarray`, `pyyaml`, `tqdm`, `pytest`, `jupyterlab`, `ipykernel`, `pip`. Add `pip:` section for anything missing on conda-forge (likely none).
+- [ ] resolve and create env: `mamba env create -f environment.yml`. If solver fails, relax pins step by step until it solves; record final pinned versions in the env file.
+- [ ] activate and editable-install the package: `mamba run -n aimip-virt pip install -e .`
+- [ ] smoke test: `mamba run -n aimip-virt python -c "import virtualizarr, icechunk, kerchunk, intake, intake_xarray, xarray, zarr, h5py, s3fs, aimip_catalog; print(virtualizarr.__version__, icechunk.__version__, intake.__version__, zarr.__version__)"`
+- [ ] register kernel: `mamba run -n aimip-virt python -m ipykernel install --user --name aimip-virt --display-name 'aimip-virt'`
+- [ ] note: if Task 6's prebuilt-driver search finds something, add it to `environment.yml` and run `mamba env update -f environment.yml -n aimip-virt`
+- [ ] no tests required for this task
+
+### Task 3: Facet parser & normalizer (`aimip_catalog.facets`)
+
+**Files:**
+- Create: `/home/a/a270088/PYTHON/aimip-data/src/aimip_catalog/facets.py`
+- Create: `/home/a/a270088/PYTHON/aimip-data/tests/test_facets.py`
+
+- [ ] in `facets.py`, define `@dataclass Facets` with fields `mip_era, activity_id, institution_id, source_id, experiment_id, variant_label, table_id, variable_id, grid_label, version, time_range, raw_path`
+- [ ] implement `parse_aimip_path(path: str | Path) -> Facets | None` that handles all 7 AI provider layouts (Ai2 / ArchesWeather V2 / ArchesWeather Gen-V2 / DLESyM / Google / NVIDIA / UMD-PARETO). Returns `None` for paths outside the AI catalog scope (e.g. ERA5, GPCP-SG, MPI-M).
+- [ ] implement `parse_reference_path(path) -> ReferenceFacets | None` for the flat ERA5/GPCP layout (fields: `source_id, frequency, variable_id, version, raw_path`).
+- [ ] implement normalisation rules: `aimip-{2,4}k → aimip-p{2,4}k`; strip cruft `NVIDIA/CMIP6/AIMIP/NVIDIA/` → `cBottle-1-3`; collapse `DLESyM/DLESyM` → `DLESyM`; map ArchesWeather files lacking version segment to `version="vNoversion"` (do **not** skip — better to surface the gap; document in `known_limitations.md`).
+- [ ] implement `to_s3_url(local_path: Path) -> str` that rewrites `/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/...` → `s3://ai-mip/...`. Handle relative paths and trailing slashes defensively.
+- [ ] write tests in `test_facets.py` with one parametrized case per provider, covering: successful parse, normalised facets match canonical CMIP6 DRS, MPI-M/ERA5/GPCP return `None` from `parse_aimip_path`, ERA5/GPCP succeed from `parse_reference_path`, NVIDIA path cruft stripped, DLESyM doubling collapsed, UMD-PARETO experiment normalised, ArchesWeather missing-version handled.
+- [ ] write `to_s3_url` tests for: under-mirror path, deeper path, file at root, idempotent on already-`s3://` URLs.
+- [ ] run `pytest tests/test_facets.py -q` — must pass before Task 4
+
+### Task 4: Mirror scanner & group builder (`aimip_catalog.scan`)
+
+**Files:**
+- Create: `/home/a/a270088/PYTHON/aimip-data/src/aimip_catalog/scan.py`
+- Create: `/home/a/a270088/PYTHON/aimip-data/tests/test_scan.py`
+
+- [ ] in `scan.py`, implement `scan_mirror(root: Path, parser=parse_aimip_path) -> list[Facets]` that walks `root` recursively for `*.nc` files and parses each via the supplied parser, dropping `None`s.
+- [ ] implement `group_by_store(facets: list[Facets]) -> dict[StoreKey, list[Facets]]` where `StoreKey = (institution_id, source_id, experiment_id, variant_label, table_id, grid_label)`. Within each group, sort by `(variable_id, time_range_start)` for deterministic processing.
+- [ ] implement `summarise_groups(groups) -> dict` returning per-`institution_id` counts of stores and files, used by the batch driver's progress logging.
+- [ ] write tests in `test_scan.py` against the live local mirror (slow but honest):
+  - [ ] expected institution_id set is exactly `{Ai2, ArchesWeather, DLESyM, Google, NVIDIA, UMD-PARETO}` (no MPI-M, ERA5, GPCP)
+  - [ ] total store count is in expected range (~200–270; tighten once real number is known)
+  - [ ] every group has ≥ 1 file
+  - [ ] no two groups have an overlapping `(variable_id, time_range)` (sanity: would indicate broken normalisation)
+  - [ ] reference parser yields ERA5 and GPCP-SG groups separately
+- [ ] run `pytest tests/test_scan.py -q` — must pass before Task 5
+
+### Task 5: Single-group builder + URL substitution (`aimip_catalog.build`)
+
+The biggest unknown in the plan is buried here: can VirtualiZarr emit references pointing at `s3://...` URLs while we read metadata from the local mirror? Resolve this **first**, before building anything else, with an explicit decision gate.
+
+**Files:**
+- Create: `/home/a/a270088/PYTHON/aimip-data/src/aimip_catalog/build.py`
+- Create: `/home/a/a270088/PYTHON/aimip-data/tests/test_build.py`
+- Create: `/home/a/a270088/PYTHON/aimip-data/notebooks/poc_single_store.ipynb` (committed with cleared outputs)
+
+**Step 5a — URL-substitution spike (do this first):**
+- [ ] in a scratch script or notebook cell, try the three approaches on **one sample file** (`/work/.../NVIDIA/.../cBottle-1-3/aimip/r1i1p1f1/Amon/clivi/gn/v20260323/clivi_Amon_*.nc`) in priority order:
+  - (a) `ObjectStoreRegistry` mapping both `s3://ai-mip/` (anonymous DKRZ endpoint) and `file:///work/.../`; pass the **s3 URL** to `open_virtual_dataset` and let the registry resolve metadata reads to whichever store has it.
+  - (b) open from `file://` URL, then post-process the resulting `ManifestArray`'s chunk-manifest URL prefix to rewrite local paths to `s3://ai-mip/...` before `to_icechunk`.
+  - (c) symlink farm: build a `file://` tree mirroring `s3://ai-mip/` paths and tell VirtualiZarr the s3 prefix maps to the symlinked tree.
+- [ ] confirm by re-opening the persisted store and checking the chunk manifest contains `s3://ai-mip/...` URLs (e.g. via `icechunk.Repository.open(...)` + zarr metadata inspection).
+- [ ] **decision gate:** if all three approaches fail or produce references that don't resolve from S3, **stop and consult the user** — the persistence model may need to fall back to kerchunk JSON as primary. Do not proceed to Step 5b.
+- [ ] document the chosen approach as a docstring at the top of `build.py`.
+
+**Step 5b — build module (only if 5a succeeded):**
+- [ ] implement `coords_to_load(ds: xr.Dataset) -> list[str]` that returns variables which are coordinates or end with `_bnds` (auto-detected, not an allowlist). Always-virtual data variables = everything else.
+- [ ] implement `build_virtual_group(files: list[Facets]) -> xr.Dataset`:
+  - group `files` by `variable_id`
+  - for each variable, build per-file virtual datasets via `open_virtual_dataset(url=to_s3_url(f.raw_path), parser=HDFParser(), registry=registry, loadable_variables=coords_to_load(...))`. If a single file fails (corrupt, unreadable), log a warning and drop just that file from the variable's list — don't crash the group.
+  - if a variable ends up with zero readable files, drop the variable entirely and add it to a `dropped_variables` list returned alongside the dataset (for provenance).
+  - if multiple files for a variable, `xr.concat([...], dim="time", coords="minimal", compat="override")`
+  - `xr.merge` across variables with `compat="override", join="exact"`
+  - return `(merged_virtual_dataset, dropped_variables)`
+- [ ] all build-time S3 reads must be **anonymous** (no env-var credentials). Pass `storage_options={'anon': True, 'client_kwargs': {'endpoint_url': 'https://s3.eu-dkrz-1.dkrz.cloud'}}` (or whatever the equivalent VirtualiZarr/icechunk parameter is) and document this is non-negotiable. Add a startup assertion: warn loudly if `AWS_ACCESS_KEY_ID` is set in the env when building.
+- [ ] before persisting, set provenance global attrs on the merged dataset:
+  - `aimip_build_timestamp` (ISO 8601, UTC)
+  - `aimip_source_files_count`
+  - `aimip_dropped_variables` (joined string or empty)
+  - `aimip_virtualizarr_version`, `aimip_icechunk_version`, `aimip_catalog_version`
+  - `aimip_store_key` (the StoreKey rendered as a string)
+- [ ] implement `persist_to_icechunk(vds, dest: Path, branch: str = "main", commit_msg: str) -> None`: create-or-open icechunk repo at `dest` (local storage), writable session, `vds.vz.to_icechunk(session.store)`, commit.
+- [ ] implement `build_one_store(store_key, files, dest_root, *, kerchunk_debug=False) -> Path`. If `kerchunk_debug=True`, also write a `_kerchunk.json` sidecar via the appropriate VirtualiZarr API in the same dest dir — this is the kerchunk fallback (helper only, no CLI flag).
+- [ ] write `notebooks/poc_single_store.ipynb`: run `build_one_store` on the cBottle-1-3 / aimip / r1i1p1f1 / Amon / gn group into `/tmp/aimip_poc/store/`, open with `xr.open_zarr(repo.readonly_session("main").store, zarr_format=3, consolidated=False)`, print summary + global attrs. Clear outputs before commit.
+- [ ] write `test_build.py` (integration tests, marked `@pytest.mark.slow`):
+  - [ ] uses the shared `poc_store` fixture from conftest. Open the POC store with `xr.open_zarr` and assert: variable names match expected, dim sizes match, the global `aimip_build_timestamp` attr is set, one numeric value matches a direct read of the underlying NetCDF.
+  - [ ] verify the chunk manifest references `s3://ai-mip/...` URLs (not `file://`).
+  - [ ] unit test (not slow): `build_virtual_group` returns `(ds, dropped)` correctly when given a manually-constructed list with one bad path; the bad variable appears in `dropped`.
+- [ ] run `mamba run -n aimip-virt pytest tests/test_build.py --runslow -q` — must pass before Task 6
+- [ ] ➕ if URL substitution needs significant code, factor it into `aimip_catalog.url`
+
+### Task 6: IcechunkSource intake driver (search first, then implement)
+
+**Files:**
+- Create: `/home/a/a270088/PYTHON/aimip-data/src/aimip_catalog/intake_icechunk.py`
+- Create: `/home/a/a270088/PYTHON/aimip-data/tests/test_intake_icechunk.py`
+
+- [ ] **search first** for prebuilt: GitHub search for `intake-icechunk` / `intake_icechunk` and `pip install intake-icechunk`. If a credible prebuilt driver exists, add to `environment.yml` and `mamba env update`, then skip the next bullet.
+- [ ] otherwise implement `IcechunkSource(intake.source.base.DataSource)`:
+  - `name = "icechunk"`, `container = "xarray"`, `version = "0.1"`
+  - `__init__(self, urlpath, branch="main", storage_options=None, consolidated=False, **kwargs)` where `urlpath` is either a local dir or `s3://bucket/prefix/`
+  - `_open_dataset()` opens `icechunk.Repository.open(storage=...)` choosing local vs s3 storage from the URL scheme. For s3 URLs default to `anonymous=True` unless `storage_options` overrides — public catalog reads must never need credentials.
+  - returns `xr.open_zarr(repo.readonly_session(branch).store, zarr_format=3, consolidated=consolidated)`
+  - `read()` returns `_open_dataset().load()`; `to_dask()` returns `_open_dataset()`
+  - `_get_schema()` returns the dataset's variable list and dims so intake can describe it without fully opening
+- [ ] write `test_intake_icechunk.py` (marked `@pytest.mark.slow` since it depends on the `poc_store` fixture):
+  - [ ] open the POC store via `IcechunkSource(urlpath=poc_store)` and via raw `xr.open_zarr` on the same store. Assert `xr.testing.assert_identical(driver_ds.to_dask(), raw_ds)` — i.e. variable names, dims, dtypes, attrs (including the `aimip_*` provenance attrs from Task 5), and at least one numeric value all match exactly.
+  - [ ] open via `intake.open_catalog` against a one-line YAML using `driver: aimip_catalog.intake_icechunk.IcechunkSource` with `args.urlpath: <poc_store>`; assert `cat['poc'].to_dask()` matches the raw baseline.
+  - [ ] error case: nonexistent urlpath raises a clean `FileNotFoundError` (or icechunk's equivalent), not a cryptic stack trace.
+  - [ ] error case: `IcechunkSource('s3://bogus/path')` with `anonymous=True` fails fast on session open, not on first array access.
+- [ ] run `mamba run -n aimip-virt pytest tests/test_intake_icechunk.py --runslow -q` — must pass before Task 7
+
+### Task 7: YAML catalog tree generator (`aimip_catalog.yaml_tree`)
+
+**Files:**
+- Create: `/home/a/a270088/PYTHON/aimip-data/src/aimip_catalog/yaml_tree.py`
+- Create: `/home/a/a270088/PYTHON/aimip-data/tests/test_yaml_tree.py`
+
+- [ ] implement `emit_tree(groups: dict[StoreKey, list[Facets]], catalog_root: Path, store_root: str) -> None`. `catalog_root` is the local dir where YAMLs land; `store_root` is the URL prefix for store paths inside YAMLs (e.g. `s3://ai-mip/catalog/CMIP6/AIMIP/` for production, or a `file://` URL for local validation).
+- [ ] tree shape (one YAML per intermediate node):
+  - `<catalog_root>/CMIP6/catalog.yaml` → `sources.AIMIP` is a `catalog` driver pointing at `AIMIP/catalog.yaml`
+  - `<catalog_root>/CMIP6/AIMIP/catalog.yaml` → one `sources.<institution_id>` per institution, each pointing at `<institution_id>/catalog.yaml`
+  - … recurse through `source_id`, `experiment_id`, `variant_label`, `table_id`
+  - `<catalog_root>/CMIP6/AIMIP/<inst>/<src>/<exp>/<var>/<tab>/catalog.yaml` → one `sources.<grid_label>` per grid, each `driver: aimip_catalog.intake_icechunk.IcechunkSource`, `args.urlpath: "{store_root}/<inst>/<src>/<exp>/<var>/<tab>/<grid>/"`
+- [ ] include a small auto-derived description / metadata block on each leaf — never hand-curated. Fields: sorted `variable_id` list, `time_range = (min(start), max(end))` across all source files, `source_files_count`, `version` (e.g. `vNoversion` for ArchesWeather V2). Drawn directly from the groups dict.
+- [ ] write `test_yaml_tree.py`:
+  - [ ] given a small synthetic groups dict (3 leaves across 2 institutions), emit_tree produces the right files at the right paths
+  - [ ] each emitted YAML is loadable by `intake.open_catalog`
+  - [ ] navigating from root to a leaf via `cat['CMIP6']['AIMIP'][...]` returns the expected `IcechunkSource` instance
+  - [ ] re-running emit_tree is idempotent (overwrites cleanly, doesn't duplicate entries)
+- [ ] run `pytest tests/test_yaml_tree.py -q` — must pass before Task 8
+
+### Task 8: End-to-end POC validation
+
+This task glues Tasks 3–7 together for one group. No new code, just a validation script + integration test that confirms the round trip works as designed.
+
+**Files:**
+- Create: `/home/a/a270088/PYTHON/aimip-data/scripts/poc_end_to_end.py`
+- Create: `/home/a/a270088/PYTHON/aimip-data/tests/test_end_to_end.py`
+
+- [ ] `poc_end_to_end.py`: scans the mirror, picks the cBottle-1-3/aimip/r1i1p1f1/Amon/gn group, builds the icechunk store at `/tmp/aimip_poc/catalog/...`, emits a tiny YAML tree at `/tmp/aimip_poc/catalog/CMIP6/...`, opens via `intake.open_catalog(...)['CMIP6']['AIMIP']['NVIDIA']['cBottle-1-3']['aimip']['r1i1p1f1']['Amon']['gn'].to_dask()`, prints the `xr.Dataset.__repr__` and one variable's `.values[0,0]` for visual sanity check
+- [ ] write `test_end_to_end.py` that runs the same flow inside `pytest`'s `tmp_path` and asserts: dataset opens cleanly; variable list matches expected; one numeric value matches a direct `xr.open_dataset(local_nc)` read of the underlying file
+- [ ] run `mamba run -n aimip-virt python scripts/poc_end_to_end.py` and visually confirm
+- [ ] run `pytest tests/test_end_to_end.py -q` — must pass before Task 9
+- [ ] ⚠️ if anything here fails, **stop and fix** before scaling — the same path is used by all 255 stores
+
+### Task 9: Batch driver for the AI catalog (`aimip_catalog.cli`)
+
+Single-process serial v1. Parallelism (`--workers`) and hierarchical filtering deferred until profiling shows they're needed.
+
+**Files:**
+- Create: `/home/a/a270088/PYTHON/aimip-data/src/aimip_catalog/cli.py`
+- Create: `/home/a/a270088/PYTHON/aimip-data/scripts/build_ai_catalog.py` (thin wrapper: `from aimip_catalog.cli import main; main()`)
+- Modify: `/home/a/a270088/PYTHON/aimip-data/pyproject.toml` (wire `aimip-build = "aimip_catalog.cli:main"` console_script)
+
+**CLI flags (v1, intentionally minimal):**
+- [ ] `--mirror-root PATH` (default `/work/ab0995/a270088/AIMIP/minio_copy/ai-mip`)
+- [ ] `--catalog-root PATH` (default `/work/ab0995/a270088/AIMIP/minio_copy/ai-mip/catalog`)
+- [ ] `--store-url-root URL` (default `file://<catalog-root>`; for the production re-emit pass `s3://ai-mip/catalog`)
+- [ ] `--scope {ai,reference}` (no `both` in v1 — run twice)
+- [ ] `--filter INST` (single institution_id only — no hierarchical parsing in v1)
+- [ ] `--resume` (skip already-built valid stores)
+- [ ] `--dry-run` (print planned actions + group counts, no I/O)
+- [ ] `--emit-only` (skip the build step entirely; only re-emit YAMLs from existing stores — used for the production-URL re-emit pass)
+
+**Behavior:**
+- [ ] startup: warn loudly if `AWS_ACCESS_KEY_ID` or `AWS_SECRET_ACCESS_KEY` is set in the env (build expects anonymous reads)
+- [ ] iterate `groups = group_by_store(scan_mirror(mirror_root))`, optionally filtered to one institution
+- [ ] for each group, wrap `build_one_store(...)` in `try/except Exception as e` — log full traceback to `<catalog_root>/_build_log.jsonl` with `{store_key, files_count, t_start, t_end, status, error_type?, error_message?, traceback?}` and **continue**. One bad group must not abort the run.
+- [ ] **`--resume` validity definition** for skipping a group: the dest dir exists AND `icechunk.Repository.open(storage)` succeeds AND the latest commit on `main` has message starting with `build:` AND `_build_log.jsonl` contains a `status="succeeded"` entry whose `store_key` matches AND the entry's `t_end` is newer than the latest source-file `mtime`. Anything else → rebuild.
+- [ ] after the build loop, call `emit_tree` with **only the succeeded groups** (drop failed ones from the YAML tree; they remain in `_build_log.jsonl` for inspection).
+- [ ] print summary at end: total/succeeded/skipped/failed counts. Exit 0 if succeeded == total, exit 1 if any failed.
+
+**Tests:**
+- [ ] in `tests/test_cli.py`, write a fast (non-slow) test invoking the CLI in-process with `--filter NVIDIA --scope ai --dry-run --catalog-root /tmp/aimip_dryrun`. Assert the printed plan lists the expected group count for cBottle-1-3, exit code 0, no files written.
+- [ ] write a small unit test for the `--resume` validity check function with a stub icechunk repo + log entry; assert it returns True/False correctly across the four conditions.
+- [ ] no full-run test in CI — full execution is a Post-Completion manual run.
+
+**Not in v1** (➕ follow-ups if needed):
+- `--workers N` with ProcessPoolExecutor — first profile the serial run; only add if too slow.
+- Hierarchical `--filter inst/src/...` — single-institution is enough for v1.
+- `--scope both` — run twice instead.
+
+### Task 10: Reference catalog (ERA5 + GPCP-SG)
+
+For ~39 small files, virtualization is over-engineering. Use stock `intake_xarray.NetCDFSource` entries pointing at the s3 URLs.
+
+**Files:**
+- Modify: `/home/a/a270088/PYTHON/aimip-data/src/aimip_catalog/yaml_tree.py` (add `emit_reference_tree(...)`)
+- Modify: `/home/a/a270088/PYTHON/aimip-data/src/aimip_catalog/cli.py` (handle `--scope reference`)
+- Modify: `/home/a/a270088/PYTHON/aimip-data/tests/test_yaml_tree.py` (add reference test)
+
+- [ ] in `yaml_tree.py`, add `emit_reference_tree(reference_facets, catalog_root, store_url_root)` that emits `<catalog_root>/observations/catalog.yaml` referencing `ERA5/catalog.yaml` and `GPCP-SG/catalog.yaml`. Each leaf is one `intake_xarray.NetCDFSource` per file with `urlpath: "{store_url_root}/<provider>/.../<file>.nc"` and `args.xarray_kwargs.engine: 'h5netcdf'`. ERA5 leaves are keyed by `(frequency, variable_id)`; GPCP-SG has only one file.
+- [ ] in `cli.py`, when `--scope reference`: scan with `parse_reference_path`, then call `emit_reference_tree`. No icechunk build step.
+- [ ] add to `tests/test_yaml_tree.py` a small test: emit a synthetic 2-leaf reference tree, load via `intake.open_catalog`, verify the leaves are `NetCDFSource` instances with correct urlpaths.
+- [ ] run `mamba run -n aimip-virt pytest tests/test_yaml_tree.py -q` — must pass before Task 11
+
+### Task 11: README + docs
+
+**Files:**
+- Modify: `/home/a/a270088/PYTHON/aimip-data/README.md`
+- Create: `/home/a/a270088/PYTHON/aimip-data/docs/usage.md`
+- Create: `/home/a/a270088/PYTHON/aimip-data/docs/known_limitations.md`
+
+- [ ] expand `README.md`: project goal, link to `docs/usage.md`, link to this plan, install instructions (`mamba env create -f environment.yml && pip install -e .`), one-line catalog-open example
+- [ ] write `docs/usage.md`: classic-intake hierarchy, navigating to a store, what each DRS level means, how to load a single variable, how to load a whole group
+- [ ] write `docs/known_limitations.md`: contiguous HDF5 chunking → full-array reads on partial slices; heterogeneous grids → no cross-grid concat; experiment-name normalisation diverges from raw S3 paths (catalog is the source of truth for facets); ArchesWeather V2's missing version segment; rebuild required when raw data changes
+- [ ] no tests required for this task
+
+### Task 12: Verify acceptance criteria
+
+- [ ] verify all Overview requirements implemented:
+  - [ ] icechunk stores per `(source_id, experiment_id, variant_label, table_id, grid_label)` (Task 5/9)
+  - [ ] classic intake hierarchical YAMLs (Task 7)
+  - [ ] `cat['CMIP6']['AIMIP'][...].to_dask()` returns multi-variable Dataset (Task 8 e2e test)
+  - [ ] coords/bounds baked, data variables virtual (Task 5)
+  - [ ] references point at `s3://ai-mip/...` (verified by Task 5's chunk-manifest assertion + Task 8 e2e check)
+  - [ ] provenance attrs (`aimip_build_timestamp`, `aimip_*_version`, etc.) present on each store (Task 5)
+  - [ ] reference catalog separate root, navigable (Task 10)
+  - [ ] facet normalisation rules applied (Task 3)
+  - [ ] no writes to raw S3 data (grep build code for any non-`anon=True` s3 write call; should find none)
+- [ ] run full test suite: `mamba run -n aimip-virt pytest --runslow -q`
+- [ ] verify on a fresh shell: `mamba activate aimip-virt && python scripts/poc_end_to_end.py`
+- [ ] no e2e UI tests apply (no UI)
+
+### Task 13: [Final] Update plan + move
+
+- [ ] update CLAUDE.md if any new conventions emerged (e.g. add IcechunkSource pattern note)
+- [ ] mark all checkboxes in this plan complete
+- [ ] `mkdir -p docs/plans/completed && git mv docs/plans/2026-04-27-aimip-virtualizarr.md docs/plans/completed/`
+- [ ] commit: `git add -A && git commit -m "docs(plan): complete AIMIP VirtualiZarr Phase 1"`
+
+## Technical Details
+
+**Package layout** (src layout chosen so the IcechunkSource is unambiguously importable by intake YAMLs):
+```
+src/aimip_catalog/
+├── __init__.py
+├── facets.py            # Facets dataclass, parse/normalise rules, to_s3_url
+├── scan.py              # mirror walker + group_by_store + summarise
+├── build.py             # build_virtual_group, persist_to_icechunk, build_one_store, coords_to_load, dump_kerchunk_sidecar
+├── intake_icechunk.py   # IcechunkSource driver
+├── yaml_tree.py         # emit_tree (AI) + emit_reference_tree (ERA5/GPCP)
+└── cli.py               # aimip-build CLI
+```
+
+**StoreKey:** `tuple(institution_id, source_id, experiment_id, variant_label, table_id, grid_label)` — a NamedTuple in `scan.py` for type clarity.
+
+**Catalog destination paths (final):**
+```
+<catalog_root>/CMIP6/catalog.yaml                                        # root → AIMIP
+<catalog_root>/CMIP6/AIMIP/catalog.yaml                                   # → institutions
+<catalog_root>/CMIP6/AIMIP/<inst>/catalog.yaml                            # → source_ids
+<catalog_root>/CMIP6/AIMIP/<inst>/<src>/catalog.yaml                      # → experiments
+<catalog_root>/CMIP6/AIMIP/<inst>/<src>/<exp>/catalog.yaml                # → variants
+<catalog_root>/CMIP6/AIMIP/<inst>/<src>/<exp>/<var>/catalog.yaml          # → tables
+<catalog_root>/CMIP6/AIMIP/<inst>/<src>/<exp>/<var>/<tab>/catalog.yaml    # → grids (leaves: IcechunkSource)
+<catalog_root>/CMIP6/AIMIP/<inst>/<src>/<exp>/<var>/<tab>/<grid>/         # icechunk repo dir
+<catalog_root>/observations/catalog.yaml                                   # reference root
+<catalog_root>/observations/{ERA5,GPCP-SG}/catalog.yaml
+```
+
+**URL conventions:**
+- During build (local dev): `store_root = file:///work/ab0995/a270088/AIMIP/minio_copy/ai-mip/catalog`
+- After S3 sync (production): `store_root = s3://ai-mip/catalog`
+- The YAML tree generator takes `store_root` as an argument so we can re-emit for either target without rebuilding stores.
+
+**VirtualiZarr API expectations** (from docs as of 2026-04-27):
+- `parser = HDFParser()`
+- `registry = ObjectStoreRegistry({...})` mapping `s3://ai-mip/` (and possibly `file:///work/...`) to the right object store
+- `vds = open_virtual_dataset(url=..., parser=parser, registry=registry, loadable_variables=[...])`
+- `xr.concat([...], dim="time")` and `xr.merge([...])` work on the resulting `xr.Dataset`s
+- `vds.vz.to_icechunk(session.store)` persists; subsequently `xr.open_zarr(repo.readonly_session("main").store, zarr_format=3, consolidated=False)` reads
+
+**Loadable variables policy:** auto-detect, not an allowlist. `coords_to_load(ds)` returns names that are either coordinates (`name in ds.coords`) or end with `_bnds`. Everything else stays virtual. This naturally handles new variables (like NVIDIA's `crs`, Ai2's `model_layer`) without code changes.
+
+**Provenance attrs** baked into each icechunk store's global attributes by `build_virtual_group` before persist:
+- `aimip_build_timestamp` — ISO 8601 UTC of when the store was built
+- `aimip_source_files_count` — int, number of source NetCDFs concatenated
+- `aimip_dropped_variables` — comma-joined list of variables dropped due to read errors (empty string if none)
+- `aimip_store_key` — the StoreKey rendered as `inst/src/exp/var/tab/grid`
+- `aimip_virtualizarr_version`, `aimip_icechunk_version`, `aimip_catalog_version` — for reproducibility
+
+**Credential contexts** (three distinct cases, do not conflate):
+1. **Build-time read of source NetCDFs from S3 (or local mirror):** anonymous always. Build code asserts no `AWS_ACCESS_KEY_ID` env var is honored; passes `storage_options={'anon': True, 'client_kwargs': {'endpoint_url': '...'}}`.
+2. **End-user read of the published catalog (`s3://ai-mip/catalog/...`):** anonymous always. `IcechunkSource` defaults `anonymous=True` for s3 urlpaths; users override only if they need a private catalog elsewhere.
+3. **Post-completion sync of catalog to S3:** scoped write key restricted to `s3://ai-mip/catalog/` prefix. Lives in user's `~/.mc/config.json` or env vars only during the `mc mirror` invocation. Never used by build or read code.
+
+## Post-Completion
+
+*Items requiring manual intervention or external systems — no checkboxes, informational only.*
+
+**Full-archive build** (the actual ~hours-long run that produces all 255 stores; Task 9's smoke test only validates `--filter NVIDIA --dry-run`):
+- Per-institution serial build (run each separately so failures are scoped):
+  ```
+  for inst in Ai2 ArchesWeather DLESyM Google NVIDIA UMD-PARETO; do
+    mamba run -n aimip-virt aimip-build --scope ai --filter "$inst" \
+      --mirror-root /work/ab0995/a270088/AIMIP/minio_copy/ai-mip \
+      --catalog-root /work/ab0995/a270088/AIMIP/minio_copy/ai-mip/catalog \
+      --store-url-root file:///work/ab0995/a270088/AIMIP/minio_copy/ai-mip/catalog \
+      --resume
+  done
+  ```
+- Inspect `<catalog-root>/_build_log.jsonl` for any `status="failed"` entries; debug and re-run with `--filter <inst> --resume`.
+- Re-emit YAML tree with the production URL root (no rebuild): `aimip-build --scope ai --emit-only --store-url-root s3://ai-mip/catalog ...`
+- Reference catalog: `aimip-build --scope reference --store-url-root s3://ai-mip/catalog ...`
+
+**Manual verification** before announcing the catalog:
+- From a fresh shell on a different machine, run the catalog-open example from `docs/usage.md` against the local catalog and confirm a non-trivial slice of one variable returns the same numeric value as a direct s3 NetCDF read.
+- Spot-check 1 store per provider (6 AI providers + 2 reference roots = 8 stores) for: variable list, dim sizes, time range, that data variables are virtual (icechunk repo size << source data size), provenance attrs present.
+
+**S3 sync** (separate step requiring scoped write credentials):
+- Mint a scoped key restricted to the `s3://ai-mip/catalog/` prefix (user has the MinIO admin to do this).
+- `mc mirror /work/ab0995/a270088/AIMIP/minio_copy/ai-mip/catalog/ <alias>/ai-mip/catalog/ --overwrite --remove`
+- Brief inconsistency window during mirror (`--remove` deletes stale files before adding new ones); document in `known_limitations.md`. Acceptable for v1 with a small audience.
+- Re-run the catalog-open example against the s3-hosted catalog from a fresh shell.
+
+**Phase 2 prerequisites** (not in this plan):
+- Once the icechunk + YAML tree exists, a STAC catalog can be generated mechanically: one STAC Item per icechunk store, with the `xarray-assets` and `datacube` extensions describing variables/dims, and the icechunk URL as the asset href.

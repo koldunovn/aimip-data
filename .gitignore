@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Test / tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+notebooks/scratch/
+
+# Environments
+.venv/
+.env
+
+# POC scratch outputs (live under /tmp by convention; ignored if anyone runs from repo root)
+/tmp/aimip_poc/
+
+# Editor / OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Claude Code per-machine settings
+.claude/settings.local.json
