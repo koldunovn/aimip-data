@@ -16,27 +16,14 @@ import xarray as xr
 
 from aimip_catalog.build import (
     S3_URL_PREFIX,
-    build_one_store,
     build_virtual_group,
     coords_to_load,
     dump_kerchunk_sidecar,
     open_icechunk_dataset,
 )
-from aimip_catalog.facets import Facets, parse_aimip_path
-from aimip_catalog.scan import StoreKey, group_by_store, scan_mirror
+from aimip_catalog.facets import Facets
 
-
-# Canonical POC group — small enough for fast iteration, real enough to catch bugs:
-# NVIDIA cBottle-1-3 / aimip / r1i1p4f1 / Amon / gn — single-file Amon variables on
-# the unstructured `i` grid. ~10 files (one per variable_id).
-POC_STORE_KEY = StoreKey(
-    institution_id="NVIDIA",
-    source_id="cBottle-1-3",
-    experiment_id="aimip",
-    variant_label="r1i1p4f1",
-    table_id="Amon",
-    grid_label="gn",
-)
+# `poc_files` and `poc_store` fixtures live in conftest.py (shared across test modules).
 
 
 # ---------------------------------------------------------------------------
@@ -79,31 +66,9 @@ def test_coords_to_load_handles_scalar_vars(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Slow integration tests (real cBottle data via S3, real icechunk persist)
+# Slow integration tests (real cBottle data via S3, real icechunk persist).
+# Uses the session-scoped `poc_store` / `poc_files` fixtures from conftest.py.
 # ---------------------------------------------------------------------------
-
-
-@pytest.fixture(scope="session")
-def poc_files(mirror_root: Path) -> list[Facets]:
-    """Locate all source files belonging to the POC group via the local mirror."""
-    facets = scan_mirror(mirror_root, parser=parse_aimip_path)
-    groups = group_by_store(facets)
-    files = groups.get(POC_STORE_KEY)
-    if not files:
-        pytest.skip(f"POC group not present in mirror: {POC_STORE_KEY}")
-    return files
-
-
-@pytest.fixture(scope="session")
-def poc_store(tmp_path_factory: pytest.TempPathFactory, poc_files: list[Facets]) -> Path:
-    """Session-scoped: build the POC icechunk store once. Used by Tasks 5/6/8.
-
-    Marked-as-slow consumers should still take this fixture (pytest doesn't
-    propagate marks via fixtures); ensure each consumer has its own
-    ``@pytest.mark.slow`` decorator.
-    """
-    dest_root = tmp_path_factory.mktemp("aimip_poc_root")
-    return build_one_store(POC_STORE_KEY, poc_files, dest_root)
 
 
 @pytest.mark.slow
@@ -114,7 +79,7 @@ def test_poc_store_opens_with_expected_structure(poc_store: Path, poc_files: lis
         f"missing data vars: {expected_vars - set(ds.data_vars)}"
     )
     # Provenance attrs baked in
-    assert ds.attrs["aimip_store_key"] == POC_STORE_KEY.as_path()
+    assert ds.attrs["aimip_store_key"] == "NVIDIA/cBottle-1-3/aimip/r1i1p4f1/Amon/gn"
     assert "aimip_build_timestamp" in ds.attrs
     assert "aimip_virtualizarr_version" in ds.attrs
     assert "aimip_icechunk_version" in ds.attrs
@@ -210,3 +175,73 @@ def test_dump_kerchunk_sidecar_writes_json(poc_files: list[Facets], tmp_path: Pa
         if isinstance(v, list) and len(v) == 3 and isinstance(v[0], str) and v[0].startswith("s3://ai-mip/")
     ]
     assert s3_chunks, "kerchunk sidecar has no virtual chunk refs pointing at s3://ai-mip/"
+
+
+@pytest.mark.slow
+def test_poc_json_roundtrip(poc_json: Path, poc_files: list[Facets]) -> None:
+    """The kerchunk JSON sidecar is readable with stock xarray + kerchunk's reference://.
+
+    No aimip_catalog install needed at read time — this is the entire point
+    of having a kerchunk-JSON leaf alongside the icechunk leaf.
+    """
+    import netCDF4 as nc
+    import xarray as xr
+
+    ds = xr.open_dataset(
+        "reference://",
+        engine="zarr",
+        backend_kwargs={
+            "storage_options": {
+                "fo": str(poc_json),
+                "target_protocol": "file",
+                "target_options": {"asynchronous": True},
+                "remote_protocol": "s3",
+                "remote_options": {
+                    "anon": True,
+                    "endpoint_url": "https://s3.eu-dkrz-1.dkrz.cloud",
+                    "asynchronous": True,
+                },
+                "asynchronous": True,
+            },
+            "consolidated": False,
+        },
+    )
+    expected_vars = {f.variable_id for f in poc_files}
+    assert set(ds.data_vars) >= expected_vars
+
+    # Provenance attrs survive into the JSON
+    assert ds.attrs.get("aimip_store_key") == "NVIDIA/cBottle-1-3/aimip/r1i1p4f1/Amon/gn"
+    assert "aimip_build_timestamp" in ds.attrs
+
+    # End-to-end value match against direct NetCDF read
+    var_id = sorted(ds.data_vars)[0]
+    src = next(f for f in poc_files if f.variable_id == var_id)
+    with nc.Dataset(src.raw_path) as raw:
+        raw_value = float(raw.variables[var_id][0, 0])
+    virt_value = float(ds[var_id].isel(time=0, i=0).values)
+    assert raw_value == virt_value
+
+
+@pytest.mark.slow
+def test_build_one_store_default_emits_both_formats(poc_files: list[Facets], tmp_path: Path) -> None:
+    """Default `build_one_store(...)` writes BOTH icechunk repo and JSON sidecar."""
+    from aimip_catalog.build import build_one_store
+    from aimip_catalog.scan import StoreKey
+
+    key = StoreKey("NVIDIA", "cBottle-1-3", "aimip", "r1i1p4f1", "Amon", "gn")
+    out = build_one_store(key, poc_files, tmp_path)
+    assert set(out) == {"icechunk", "json"}
+    assert out["icechunk"].is_dir()
+    assert out["json"].is_file() and out["json"].suffix == ".json"
+
+
+@pytest.mark.slow
+def test_build_one_store_formats_subset(poc_files: list[Facets], tmp_path: Path) -> None:
+    """`formats=("json",)` skips icechunk emission."""
+    from aimip_catalog.build import build_one_store
+    from aimip_catalog.scan import StoreKey
+
+    key = StoreKey("NVIDIA", "cBottle-1-3", "aimip", "r1i1p4f1", "Amon", "gn")
+    out = build_one_store(key, poc_files, tmp_path, formats=("json",))
+    assert set(out) == {"json"}
+    assert not (tmp_path / "NVIDIA" / "cBottle-1-3" / "aimip" / "r1i1p4f1" / "Amon" / "gn").exists()

@@ -258,21 +258,50 @@ def open_icechunk_dataset(dest: Path | str, *, branch: str = "main") -> xr.Datas
     return xr.open_zarr(ro.store, zarr_format=3, consolidated=False)
 
 
-def dump_kerchunk_sidecar(vds: xr.Dataset, dest_dir: Path | str) -> Path:
-    """Write a kerchunk JSON sidecar (``_kerchunk.json``) next to a store.
+def persist_to_kerchunk_json(vds: xr.Dataset, dest: Path | str) -> Path:
+    """Persist a virtual dataset as a kerchunk JSON sidecar at ``dest``.
 
-    Debug helper, not a parallel deliverable — useful for ``cat``/diffing
-    the chunk manifest when investigating issues. Not wired to a CLI flag.
+    This is the stock-tools-compatible read path. Consumers open with::
+
+        ds = xr.open_dataset(
+            "reference://", engine="zarr",
+            backend_kwargs={"storage_options": {
+                "fo": "<json path>", "target_protocol": "file",
+                "remote_protocol": "s3",
+                "remote_options": {"anon": True, "endpoint_url": "https://s3.eu-dkrz-1.dkrz.cloud",
+                                   "asynchronous": True},
+                "asynchronous": True}, "consolidated": False})
+
+    No ``aimip_catalog`` install required — that's the point of the JSON
+    leaf in the catalog YAML tree.
+
+    **Why JSON not parquet?** We tried parquet first; the kerchunk parquet
+    writer (LazyReferenceMapper) silently drops 0-d scalar variables (CMIP6
+    ``crs``), and the parquet *reader* hits known incompat bugs in this
+    version stack (``numpy.float64 has no len()``, async-mode mismatch
+    between sync ``file://`` and async ``s3://`` filesystems). JSON is
+    ~5× larger on disk but reads correctly with the same stock-tools
+    pattern that ships in the user's existing scripts. ~3 MiB/store ×
+    ~239 stores ≈ ~760 MiB of catalog metadata for the AI tree —
+    manageable.
     """
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    vds.vz.to_kerchunk(filepath=str(dest), format="json")
+    return dest
+
+
+# Back-compat alias retained so any external callers / tests using the
+# debug-helper name keep working. The implementation is identical to
+# :func:`persist_to_kerchunk_json`.
+def dump_kerchunk_sidecar(vds: xr.Dataset, dest_dir: Path | str) -> Path:
+    """Write ``_kerchunk.json`` next to a store. Debug-only entry point."""
     dest_dir = Path(dest_dir)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    out = dest_dir / "_kerchunk.json"
-    vds.vz.to_kerchunk(filepath=str(out), format="json")
-    return out
+    return persist_to_kerchunk_json(vds, dest_dir / "_kerchunk.json")
 
 
 # ---------------------------------------------------------------------------
-# Top-level convenience: one StoreKey -> one icechunk repo on disk.
+# Top-level convenience: one StoreKey -> dual-format on disk.
 # ---------------------------------------------------------------------------
 
 
@@ -281,22 +310,43 @@ def build_one_store(
     files: list[Facets],
     dest_root: Path | str,
     *,
-    kerchunk_debug: bool = False,
-) -> Path:
-    """Build a single icechunk store for ``(store_key, files)`` under ``dest_root``.
+    formats: tuple[str, ...] = ("icechunk", "json"),
+) -> dict[str, Path]:
+    """Build the configured formats for one ``(store_key, files)`` group.
 
-    On-disk layout: ``<dest_root>/<institution>/<source>/<exp>/<variant>/<table>/<grid>/``.
-    Returns the path to the created icechunk repo dir.
+    On-disk layout (both formats live in the same parent dir, distinguished
+    by the ``.json`` suffix on the file vs no suffix on the icechunk dir)::
+
+        <dest_root>/<institution>/<source>/<exp>/<variant>/<table>/<grid>/       # icechunk repo dir
+        <dest_root>/<institution>/<source>/<exp>/<variant>/<table>/<grid>.json   # kerchunk JSON sidecar
+
+    Parameters
+    ----------
+    formats:
+        Subset of ``("icechunk", "json")``. Default is both. The JSON path
+        is the stock-tools-compatible read path; icechunk needs the
+        custom :class:`aimip_catalog.intake_icechunk.IcechunkSource` driver
+        but offers Zarr-v3 / transactional features.
+
+    Returns
+    -------
+    dict
+        ``{format_name: path}`` for each format that was emitted.
     """
-    dest = Path(dest_root) / store_key.as_path()
+    base = Path(dest_root) / store_key.as_path()
     vds, dropped = build_virtual_group(files)
     vds.attrs["aimip_store_key"] = store_key.as_path()
-    persist_to_icechunk(vds, dest, commit_msg=f"build: {store_key.as_path()}")
-    if kerchunk_debug:
-        dump_kerchunk_sidecar(vds, dest)
+
+    out: dict[str, Path] = {}
+    if "icechunk" in formats:
+        persist_to_icechunk(vds, base, commit_msg=f"build: {store_key.as_path()}")
+        out["icechunk"] = base
+    if "json" in formats:
+        out["json"] = persist_to_kerchunk_json(vds, base.with_suffix(".json"))
+
     if dropped:
         logger.warning("store %s dropped variables: %s", store_key.as_path(), dropped)
-    return dest
+    return out
 
 
 __all__ = [
@@ -307,6 +357,7 @@ __all__ = [
     "coords_to_load",
     "build_virtual_group",
     "persist_to_icechunk",
+    "persist_to_kerchunk_json",
     "open_icechunk_dataset",
     "dump_kerchunk_sidecar",
     "build_one_store",

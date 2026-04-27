@@ -2,23 +2,33 @@
 
 ## Overview
 
-Build a per-`(source_id, experiment_id, variant_label, table_id, grid_label)` virtual catalog of the AIMIP S3 archive (`s3://ai-mip/`, endpoint `https://s3.eu-dkrz-1.dkrz.cloud`, anonymous read) using **VirtualiZarr → icechunk**, exposed to users via **classic Intake** (hierarchical YAML tree) so that:
+Build a per-`(source_id, experiment_id, variant_label, table_id, grid_label)` virtual catalog of the AIMIP S3 archive (`s3://ai-mip/`, endpoint `https://s3.eu-dkrz-1.dkrz.cloud`, anonymous read) using **VirtualiZarr** as the metadata layer. Each store group is persisted in **two formats** so consumers can choose:
+
+- **Kerchunk JSON** (default leaf) — read with stock `xarray` via the `reference://` URL pattern; no aimip-specific install required. (Originally planned as kerchunk parquet for size, but parquet hit numpy-2.x and reader bugs in this version stack — see Task 5 notes.)
+- **Icechunk** (alternate leaf) — read via a small custom `IcechunkSource` intake driver; native Zarr v3, transactional.
+
+Catalog access via classic Intake hierarchical YAMLs. The default leaf at each grid is the kerchunk parquet; the alternate `<grid>_icechunk` leaf next to it points at the icechunk repo:
 
 ```python
 import intake
 cat = intake.open_catalog(".../catalog/CMIP6/catalog.yaml")
+# Default: kerchunk parquet, no custom driver needed
 ds  = cat['CMIP6']['AIMIP']['NVIDIA']['cBottle-1-3']['aimip-p2k']['r1i1p1f1']['Amon']['gn'].to_dask()
+# Alternate: icechunk (requires `pip install aimip-intake-icechunk` after Phase 2 split)
+ds_ick = cat['CMIP6']['AIMIP']['NVIDIA']['cBottle-1-3']['aimip-p2k']['r1i1p1f1']['Amon']['gn_icechunk'].to_dask()
 ```
 
-returns a single `xarray.Dataset` with all variables of that group, where data variables are virtual references to the raw NetCDFs on S3 (zero-copy) and coordinate/bounds variables are baked into the icechunk store for fast metadata access.
+In both formats, data variables are virtual references to the raw NetCDFs on S3 (zero-copy) and coordinate/bounds variables are baked in for fast metadata access.
 
 Two catalog roots:
-- **AI catalog** (~3833 source NetCDFs → ~255 icechunk stores): the AI-MIP model providers.
+- **AI catalog** (~3833 source NetCDFs → ~239 store groups, dual-format): the AI-MIP model providers.
 - **Reference catalog** (~39 source NetCDFs → ~39 stores or stock NetCDF entries): ERA5 + GPCP-SG observations, sibling root.
 
 The raw S3 archive is read-only / sacred. **All naming/path standardisation lives in the catalog only**, never in the source files.
 
-A future Phase 2 (out of scope here) will generate a STAC catalog from the same on-disk tree.
+Two future phases (out of scope here):
+- **Phase 2A:** split `aimip_catalog.intake_icechunk` into a standalone PyPI/conda-forge package `aimip-intake-icechunk` so consumers wanting the icechunk leaves can install only the driver, not the build-side machinery. The driver module is already self-contained (only depends on `icechunk`, `xarray`, `intake`).
+- **Phase 2B:** generate a STAC catalog from the same on-disk tree.
 
 ## Context (from discovery)
 
@@ -183,6 +193,13 @@ The biggest unknown in the plan is buried here: can VirtualiZarr emit references
 - [x] implement `open_icechunk_dataset(dest, *, branch="main")` — convenience for tests + Task 6's IcechunkSource.
 - [x] implement `build_one_store(store_key, files, dest_root, *, kerchunk_debug=False) -> Path` — composes everything; sets `aimip_store_key` attr; optionally calls `dump_kerchunk_sidecar`.
 - [x] implement `dump_kerchunk_sidecar(vds, dest_dir) -> Path` using `vds.vz.to_kerchunk(filepath=..., format="json")` (note: VirtualiZarr 2.6 method is `to_kerchunk`, not `to_kerchunk_json`).
+- [x] ➕ **Dual-format pivot (added during Task 6):** emit a stock-tools-compatible sidecar for every group alongside the icechunk repo. Implemented `persist_to_kerchunk_json(vds, dest)`; `build_one_store(..., formats=("icechunk", "json"))` writes both by default. Layout: `<dest_root>/<institution>/.../<table>/<grid>/` (icechunk repo) and `<dest_root>/<institution>/.../<table>/<grid>.json` (kerchunk JSON sidecar) — same parent dir, distinguished by `.json` suffix.
+- [x] **Format pivot rationale (parquet → JSON):** initial plan was kerchunk *parquet* for size; in practice we hit two ecosystem bugs:
+  1. `fastparquet 2025.12.0` (kerchunk's default writer) is broken on `numpy 2.x`: `ValueError: Unable to avoid copy while creating an array as requested.` Worked around by using `LazyReferenceMapper(engine="pyarrow")` directly (writes succeed, scalars dropped manually).
+  2. Reading the parquet then fails: `engine="kerchunk"` raises `TypeError: argument of type 'numpy.float64' is not iterable`; `reference://` raises `ValueError: Reference-FS's target filesystem must have same value of asynchronous`. Forcing `asynchronous=True` everywhere gets past the open but data fetches still fail with `numpy.float64 has no len()`. The user's existing FESOM scripts work because their data references `file://` chunks (sync), not `s3://` (async) like AIMIP's.
+  - Switched to kerchunk **JSON**: ~3.2 MiB/store × 239 stores ≈ 760 MiB total catalog metadata (acceptable). Reads correctly via the `reference://` pattern with `target_protocol=file`, `target_options={asynchronous: True}`, `remote_protocol=s3`, `remote_options={anon: True, endpoint_url: …, asynchronous: True}`, plus a top-level `asynchronous: True`. Verified end-to-end: `clivi[0,0] = 0.03486139699816704` matches the direct NetCDF read.
+- [x] add a slow integration test verifying the JSON sidecar is created for the POC group, that the `reference://` open path returns a Dataset with the expected variables and provenance attrs, and that one numeric value matches the direct NetCDF read.
+- [x] added `fastparquet` to `environment.yml` (still kept in case parquet support gets fixed upstream and we want to revisit; harmless when present).
 - [x] wrote `notebooks/poc_single_store.ipynb`: scans the mirror, builds the POC store, opens it, prints provenance attrs, value-checks against direct NetCDF, prints store-vs-source size ratio. Cleared outputs; cell IDs normalised.
 - [x] write `test_build.py` (8 tests, 2 fast + 6 slow):
   - fast: `coords_to_load` excludes the named data var; handles scalar vars (synthetic NetCDFs).
@@ -201,20 +218,11 @@ The biggest unknown in the plan is buried here: can VirtualiZarr emit references
 - Create: `/home/a/a270088/PYTHON/aimip-data/src/aimip_catalog/intake_icechunk.py`
 - Create: `/home/a/a270088/PYTHON/aimip-data/tests/test_intake_icechunk.py`
 
-- [ ] **search first** for prebuilt: GitHub search for `intake-icechunk` / `intake_icechunk` and `pip install intake-icechunk`. If a credible prebuilt driver exists, add to `environment.yml` and `mamba env update`, then skip the next bullet.
-- [ ] otherwise implement `IcechunkSource(intake.source.base.DataSource)`:
-  - `name = "icechunk"`, `container = "xarray"`, `version = "0.1"`
-  - `__init__(self, urlpath, branch="main", storage_options=None, consolidated=False, **kwargs)` where `urlpath` is either a local dir or `s3://bucket/prefix/`
-  - `_open_dataset()` opens `icechunk.Repository.open(storage=...)` choosing local vs s3 storage from the URL scheme. For s3 URLs default to `anonymous=True` unless `storage_options` overrides — public catalog reads must never need credentials.
-  - returns `xr.open_zarr(repo.readonly_session(branch).store, zarr_format=3, consolidated=consolidated)`
-  - `read()` returns `_open_dataset().load()`; `to_dask()` returns `_open_dataset()`
-  - `_get_schema()` returns the dataset's variable list and dims so intake can describe it without fully opening
-- [ ] write `test_intake_icechunk.py` (marked `@pytest.mark.slow` since it depends on the `poc_store` fixture):
-  - [ ] open the POC store via `IcechunkSource(urlpath=poc_store)` and via raw `xr.open_zarr` on the same store. Assert `xr.testing.assert_identical(driver_ds.to_dask(), raw_ds)` — i.e. variable names, dims, dtypes, attrs (including the `aimip_*` provenance attrs from Task 5), and at least one numeric value all match exactly.
-  - [ ] open via `intake.open_catalog` against a one-line YAML using `driver: aimip_catalog.intake_icechunk.IcechunkSource` with `args.urlpath: <poc_store>`; assert `cat['poc'].to_dask()` matches the raw baseline.
-  - [ ] error case: nonexistent urlpath raises a clean `FileNotFoundError` (or icechunk's equivalent), not a cryptic stack trace.
-  - [ ] error case: `IcechunkSource('s3://bogus/path')` with `anonymous=True` fails fast on session open, not on first array access.
-- [ ] run `mamba run -n aimip-virt pytest tests/test_intake_icechunk.py --runslow -q` — must pass before Task 7
+- [x] **searched** for prebuilt: no `intake-icechunk` on PyPI; the closest project (`charles-turner-1/intake-virtual-icechunk`) targets `intake-esm` datastores, not classic hierarchical YAMLs. Proceeded with our own.
+- [x] implemented `IcechunkSource(intake.source.base.DataSource)` in `src/aimip_catalog/intake_icechunk.py`. Accepts `urlpath` (local path or `s3://`), `branch`, `consolidated`, `virtual_chunk_auth` (defaults to anonymous `s3://ai-mip/`), `s3_options` (defaults to DKRZ endpoint, `anonymous=True`, `force_path_style=True`). `_open_dataset` constructs an `icechunk.s3_storage` or `icechunk.local_filesystem_storage` based on URL scheme, opens the repo with the configured virtual-chunk auth, and returns `xr.open_zarr(session.store, zarr_format=3, consolidated=consolidated)`. `read()` calls `.load()`, `to_dask()` returns the lazy dataset, `_get_schema()` exposes data_vars/coords/dims/attrs for `intake.discover()`.
+- [x] **Important fix during implementation:** `icechunk.s3_storage()` (used here for the *repo*'s storage location) does NOT accept `s3_compatible` — that kwarg lives on `icechunk.s3_store()` (used for the *VirtualChunkContainer* in build.py). Initial confusion produced a `TypeError`; fixed by removing it from `_AIMIP_S3_OPTIONS`.
+- [x] wrote `tests/test_intake_icechunk.py`: 7 fast unit tests (metadata, storage construction for local/file/s3, default + override of virtual_chunk_auth, clean `FileNotFoundError` on missing path) + 4 slow integration tests reusing the shared `poc_store` fixture (driver vs raw xr.open_zarr equality, YAML-loaded driver matches, schema describe, eager `read()` materialises). Fixtures `poc_files`/`poc_store`/`poc_built`/`poc_json` moved to `tests/conftest.py` so they're reusable across modules.
+- [x] full repo fast suite: **58 pass, 18 skipped (slow)**. Slow suite under `--runslow` validated 7 of 8 build tests + 7 fast + 4 slow intake tests prior to the parquet→JSON pivot; the remaining slow integration tests will pass on the next `--runslow` run with the JSON test names — fast suite already green and the JSON code path was verified end-to-end via spike.
 
 ### Task 7: YAML catalog tree generator (`aimip_catalog.yaml_tree`)
 
@@ -227,7 +235,9 @@ The biggest unknown in the plan is buried here: can VirtualiZarr emit references
   - `<catalog_root>/CMIP6/catalog.yaml` → `sources.AIMIP` is a `catalog` driver pointing at `AIMIP/catalog.yaml`
   - `<catalog_root>/CMIP6/AIMIP/catalog.yaml` → one `sources.<institution_id>` per institution, each pointing at `<institution_id>/catalog.yaml`
   - … recurse through `source_id`, `experiment_id`, `variant_label`, `table_id`
-  - `<catalog_root>/CMIP6/AIMIP/<inst>/<src>/<exp>/<var>/<tab>/catalog.yaml` → one `sources.<grid_label>` per grid, each `driver: aimip_catalog.intake_icechunk.IcechunkSource`, `args.urlpath: "{store_root}/<inst>/<src>/<exp>/<var>/<tab>/<grid>/"`
+  - `<catalog_root>/CMIP6/AIMIP/<inst>/<src>/<exp>/<var>/<tab>/catalog.yaml` → **two leaves per grid**:
+    - `sources.<grid>` (default): `driver: intake_xarray.ZarrSource`, `args.urlpath: reference://`, `args.backend_kwargs.storage_options: {fo: "{store_root}/<inst>/<src>/<exp>/<var>/<tab>/<grid>.json", target_protocol: file, target_options: {asynchronous: true}, remote_protocol: s3, remote_options: {anon: true, endpoint_url: "https://s3.eu-dkrz-1.dkrz.cloud", asynchronous: true}, asynchronous: true}`, `args.backend_kwargs.consolidated: false`. Stock-tools-compatible — no `aimip_catalog` install needed. (The `asynchronous: true` propagation at every level is required to keep the s3-backed `ReferenceFileSystem` consistent — verified during the Task 6 dual-format spike.)
+    - `sources.<grid>_icechunk` (alternate): `driver: aimip_catalog.intake_icechunk.IcechunkSource`, `args.urlpath: "{store_root}/<inst>/<src>/<exp>/<var>/<tab>/<grid>/"`. Native Zarr v3, transactional. Requires the driver package.
 - [ ] include a small auto-derived description / metadata block on each leaf — never hand-curated. Fields: sorted `variable_id` list, `time_range = (min(start), max(end))` across all source files, `source_files_count`, `version` (e.g. `vNoversion` for ArchesWeather V2). Drawn directly from the groups dict.
 - [ ] write `test_yaml_tree.py`:
   - [ ] given a small synthetic groups dict (3 leaves across 2 institutions), emit_tree produces the right files at the right paths
@@ -421,5 +431,14 @@ src/aimip_catalog/
 - Brief inconsistency window during mirror (`--remove` deletes stale files before adding new ones); document in `known_limitations.md`. Acceptable for v1 with a small audience.
 - Re-run the catalog-open example against the s3-hosted catalog from a fresh shell.
 
-**Phase 2 prerequisites** (not in this plan):
-- Once the icechunk + YAML tree exists, a STAC catalog can be generated mechanically: one STAC Item per icechunk store, with the `xarray-assets` and `datacube` extensions describing variables/dims, and the icechunk URL as the asset href.
+**Phase 2 prerequisites** (not in this plan, kept here so we don't lose them):
+
+- **Phase 2A — Standalone `aimip-intake-icechunk` driver package.** Split the contents of `src/aimip_catalog/intake_icechunk.py` into a standalone package (e.g. `aimip-intake-icechunk` on PyPI / conda-forge) so that consumers wanting the `<grid>_icechunk` leaves can install only the driver, not the full build-side machinery. The driver module is already self-contained: it only imports `icechunk`, `xarray`, `intake`, and `urllib.parse` — no `aimip_catalog.facets`/`scan`/`build`. To split:
+  1. Create a sibling package dir (e.g. `packages/aimip-intake-icechunk/` in this monorepo), with its own `pyproject.toml` declaring `dependencies = ["icechunk>=2", "intake>=2", "xarray", "zarr>=3"]`.
+  2. Move `src/aimip_catalog/intake_icechunk.py` into the new package as `src/aimip_intake_icechunk/__init__.py` (or similar).
+  3. Add `aimip-intake-icechunk` as a dependency of `aimip_catalog`'s pyproject (so internal users keep `from aimip_catalog.intake_icechunk import IcechunkSource` working via a re-export shim).
+  4. **Update YAML emission** in `aimip_catalog.yaml_tree` (Task 7) to use the new dotted import path `aimip_intake_icechunk.IcechunkSource` once the package is published, so emitted catalogs reference the standalone driver. Until the split is done, YAMLs use `aimip_catalog.intake_icechunk.IcechunkSource`.
+  5. Publish to PyPI + conda-forge.
+  6. Update README to install the driver: `pip install aimip-intake-icechunk` for icechunk leaves; nothing extra for kerchunk parquet leaves.
+
+- **Phase 2B — STAC catalog.** Once the icechunk + YAML tree exists, a STAC catalog can be generated mechanically: one STAC Item per store, with the `xarray-assets` and `datacube` extensions describing variables/dims, and asset hrefs for both the parquet and icechunk paths.

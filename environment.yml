@@ -32,6 +32,7 @@ dependencies:
   # Build/CLI deps
   - pyyaml
   - tqdm
+  - fastparquet  # kerchunk LazyReferenceMapper parquet writer
 
   # Test + dev tooling
   - pytest
