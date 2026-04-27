@@ -101,25 +101,25 @@ A future Phase 2 (out of scope here) will generate a STAC catalog from the same 
 - Create: `/home/a/a270088/PYTHON/aimip-data/tests/__init__.py`
 - Create: `/home/a/a270088/PYTHON/aimip-data/tests/conftest.py` (defines `MIRROR_ROOT` fixture pointing at `/work/.../minio_copy/ai-mip/`)
 
-- [ ] `cd /home/a/a270088/PYTHON/aimip-data && git init -b main`
-- [ ] write `.gitignore` with one pattern per line: `.ipynb_checkpoints/`, `__pycache__/`, `*.pyc`, `.pytest_cache/`, `notebooks/scratch/` (NOT `notebooks/` — POC notebooks are committed with cleared outputs), `dist/`, `*.egg-info/`, `.venv/`, `/tmp/aimip_poc/`. The catalog output dir lives at `/work/.../catalog/`, outside this repo, so no exclusion needed.
-- [ ] write `pyproject.toml` declaring package `aimip_catalog` with src layout, build-backend `setuptools`, and a console_script stub for `aimip-build` (script wired in Task 9)
-- [ ] write a one-paragraph `README.md` linking to this plan
-- [ ] verify package importable: `python -c "import aimip_catalog"` (after editable install in Task 2)
-- [ ] no tests required for this task
+- [x] `cd /home/a/a270088/PYTHON/aimip-data && git init -b main`
+- [x] write `.gitignore` with one pattern per line: `.ipynb_checkpoints/`, `__pycache__/`, `*.pyc`, `.pytest_cache/`, `notebooks/scratch/` (NOT `notebooks/` — POC notebooks are committed with cleared outputs), `dist/`, `*.egg-info/`, `.venv/`, `/tmp/aimip_poc/`, `.claude/settings.local.json`. The catalog output dir lives at `/work/.../catalog/`, outside this repo, so no exclusion needed.
+- [x] write `pyproject.toml` declaring package `aimip_catalog` with src layout, build-backend `setuptools`, and a console_script stub for `aimip-build` (script wired in Task 9). Also registers the `slow` pytest marker for the `--runslow` flag from `conftest.py`.
+- [x] write a one-paragraph `README.md` linking to this plan
+- [x] verify package importable: `python -c "import aimip_catalog"` (verified during Task 2 smoke test → `0.1.0.dev0`)
+- [x] no tests required for this task
 
 ### Task 2: Fresh mamba env `aimip-virt` with pinned deps
 
 **Files:**
 - Create: `/home/a/a270088/PYTHON/aimip-data/environment.yml`
 
-- [ ] write `environment.yml` with name `aimip-virt`, `python=3.12`, channel `conda-forge`. Packages: `virtualizarr`, `icechunk`, `kerchunk`, `zarr>=3`, `xarray`, `dask`, `numpy`, `s3fs`, `fsspec`, `aiohttp`, `h5py`, `h5netcdf`, `netCDF4`, `intake>=2`, `intake-xarray`, `pyyaml`, `tqdm`, `pytest`, `jupyterlab`, `ipykernel`, `pip`. Add `pip:` section for anything missing on conda-forge (likely none).
-- [ ] resolve and create env: `mamba env create -f environment.yml`. If solver fails, relax pins step by step until it solves; record final pinned versions in the env file.
-- [ ] activate and editable-install the package: `mamba run -n aimip-virt pip install -e .`
-- [ ] smoke test: `mamba run -n aimip-virt python -c "import virtualizarr, icechunk, kerchunk, intake, intake_xarray, xarray, zarr, h5py, s3fs, aimip_catalog; print(virtualizarr.__version__, icechunk.__version__, intake.__version__, zarr.__version__)"`
-- [ ] register kernel: `mamba run -n aimip-virt python -m ipykernel install --user --name aimip-virt --display-name 'aimip-virt'`
+- [x] write `environment.yml` with name `aimip-virt`, `python=3.12`, channel `conda-forge`. Packages: `virtualizarr`, `icechunk`, `kerchunk`, `zarr>=3`, `xarray`, `dask`, `numpy`, `s3fs`, `fsspec`, `aiohttp`, `h5py`, `h5netcdf`, `netCDF4`, `intake>=2`, `intake-xarray`, `pyyaml`, `tqdm`, `pytest`, `jupyterlab`, `ipykernel`, `pip`. No `pip:` section needed — everything resolved on conda-forge.
+- [x] resolve and create env: `mamba env create -f environment.yml` — solver succeeded, 295 packages, no pin relaxation needed. Resolved versions: virtualizarr 2.6.0, icechunk 2.0.3, kerchunk 0.2.10, xarray 2026.4.0, zarr 3.1.6, intake 2.0.9, intake_xarray 2.0.0, h5py 3.16.0, netCDF4 1.7.4, s3fs 2026.3.0, dask 2026.3.0, numpy 2.4.3.
+- [x] editable-install the package: `mamba run -n aimip-virt pip install -e .`
+- [x] smoke test: imports of all 16 key packages succeeded; `aimip_catalog.__version__ == '0.1.0.dev0'`.
+- [x] register kernel: `mamba run -n aimip-virt python -m ipykernel install --user --name aimip-virt --display-name 'aimip-virt'` → installed at `~/.local/share/jupyter/kernels/aimip-virt`.
 - [ ] note: if Task 6's prebuilt-driver search finds something, add it to `environment.yml` and run `mamba env update -f environment.yml -n aimip-virt`
-- [ ] no tests required for this task
+- [x] no tests required for this task
 
 ### Task 3: Facet parser & normalizer (`aimip_catalog.facets`)
 

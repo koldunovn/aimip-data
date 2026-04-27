@@ -1,0 +1,40 @@
+name: aimip-virt
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+
+  # Core virtualization stack
+  - virtualizarr
+  - icechunk
+  - kerchunk
+  - zarr>=3
+
+  # xarray + array stack
+  - xarray
+  - dask
+  - numpy
+
+  # Object store + filesystems
+  - s3fs
+  - fsspec
+  - aiohttp
+
+  # NetCDF/HDF5 backends (HDFParser uses h5py; xarray uses h5netcdf or netCDF4)
+  - h5py
+  - h5netcdf
+  - netCDF4
+
+  # Catalog layer (classic Intake, NOT intake-esm)
+  - intake>=2
+  - intake-xarray
+
+  # Build/CLI deps
+  - pyyaml
+  - tqdm
+
+  # Test + dev tooling
+  - pytest
+  - jupyterlab
+  - ipykernel
+  - pip
