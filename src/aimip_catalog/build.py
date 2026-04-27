@@ -188,11 +188,27 @@ def build_virtual_group(files: Iterable[Facets]) -> tuple[xr.Dataset, list[str]]
             dropped.append(var_id)
             continue
 
-        var_ds = (
-            per_file[0]
-            if len(per_file) == 1
-            else xr.concat(per_file, dim="time", coords="minimal", compat="override")
-        )
+        if len(per_file) == 1:
+            var_datasets.append(per_file[0])
+            continue
+
+        # Per-variable concat is the most common point of failure for
+        # contiguous-chunked sources (Ai2 day, DLESyM day, …) because the
+        # first file's time extent often differs from subsequent ones (e.g.
+        # 1978-10 to 1979-12 = 457 days vs. 365/366 for full years), and
+        # combined with HDF5 `contiguous` storage every file becomes a
+        # single chunk of its own size. Without ZEP003 (variable-length
+        # chunks), xr.concat refuses. Catch this here so one unbuildable
+        # variable doesn't poison the whole group.
+        try:
+            var_ds = xr.concat(per_file, dim="time", coords="minimal", compat="override")
+        except Exception as exc:
+            logger.warning(
+                "dropping variable %s — concat failed: %s: %s",
+                var_id, type(exc).__name__, exc,
+            )
+            dropped.append(var_id)
+            continue
         var_datasets.append(var_ds)
 
     if not var_datasets:

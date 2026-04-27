@@ -8,6 +8,30 @@ Many AIMIP source NetCDFs are written with HDF5 `contiguous` storage (no interna
 
 We don't rewrite the data (raw archive is sacred), and the per-store provenance attrs let you tell at a glance: variables with `chunks=contiguous` in the underlying NetCDF will appear as 1-chunk virtual arrays. Cost is bandwidth, not correctness.
 
+## ZEP003 (variable-length chunks): some `day` groups can't be concat'd
+
+Providers whose `day` files are stored with HDF5 `contiguous` chunking *and*
+split into per-year files of differing time extent run into a hard
+zarr-python limitation: each file becomes one chunk of size = its own time
+dimension, so concatenating yields chunks of different shapes — exactly
+what [ZEP003 (Variable-length Chunks)](https://zarr.dev/zeps/draft/ZEP0003.html)
+exists to address. Until ZEP003 is stable in zarr-python:
+
+- **Ai2 `day`** (60 stores) and **DLESyM `day`** (likely all 30 stores) use
+  contiguous storage *and* have one ~15-month "spin-up" file followed by
+  per-year files (457 vs 365 vs 366 days). All `day`-group concats fail.
+- **`build_virtual_group` catches per-variable concat errors** and drops
+  the variable (logging which); if every variable in the group fails, the
+  whole group is logged as failed in `_build_log.jsonl` and excluded from
+  the catalog tree.
+- The corresponding `Amon` groups (and all groups for providers with
+  proper internal chunks — Google, ArchesWeather, NVIDIA, UMD-PARETO) are
+  unaffected.
+
+When ZEP003 lands or affected providers republish with proper chunks,
+nothing here needs to change — those groups will simply start succeeding
+on the next `--resume` run.
+
 ## No cross-grid concatenation
 
 Heterogeneous grids inside one model (e.g. NVIDIA cBottle's unstructured `i` axis vs. Ai2's regular `(lat, lon)` vs. DLESyM's healpix-like `face/height/width`) are kept in separate stores. There is no global "all data on one common grid" view; the store granularity ends at `grid_label`.
