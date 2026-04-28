@@ -54,18 +54,20 @@ Two access paths, two dependency sets.
 For Amon-frequency data and most day-frequency providers. Works with stock xarray + zarr; no AIMIP-specific code.
 
 ```bash
-pip install xarray intake intake-xarray kerchunk fsspec s3fs zarr
+pip install xarray intake intake-xarray kerchunk fsspec s3fs zarr jinja2 h5netcdf
 ```
+
+> `jinja2` is needed because the catalog YAMLs use `{{ CATALOG_DIR }}` templating; `intake` doesn't pull it automatically. `h5netcdf` is for the observations sibling catalog (raw NetCDFs).
 
 ### Path 2 — icechunk (required for some day-frequency groups)
 
 A subset of day-frequency stores cannot be expressed as pure kerchunk references and exist only as icechunk repos. To read those (and as a more performant alternative to kerchunk JSON for any group), install:
 
 ```bash
-pip install xarray intake intake-xarray icechunk aimip-intake-icechunk
+pip install xarray intake intake-xarray icechunk aimip-intake-icechunk jinja2 h5netcdf
 ```
 
-`aimip-intake-icechunk` is a small intake driver that handles the icechunk-specific open arguments (anonymous virtual chunk access, DKRZ S3 endpoint with `force_path_style=True`).
+`aimip-intake-icechunk` is a small intake driver (separate package on PyPI: https://pypi.org/project/aimip-intake-icechunk/) that handles the icechunk-specific open arguments (anonymous virtual chunk access, DKRZ S3 endpoint with `force_path_style=True`).
 
 > **Which groups are icechunk-only?** ~90 of 239 stores — primarily `Ai2/ACE2-1-ERA5/.../day/gn`, `DLESyM/.../{Amon,day}/gn`, and `Google/.../day/gn`. The catalog hides this detail: when only the icechunk leaf exists, intake exposes only `<grid>_icechunk` (no `<grid>` sibling). Trying to navigate to a missing kerchunk leaf returns a clear "not found" error.
 
