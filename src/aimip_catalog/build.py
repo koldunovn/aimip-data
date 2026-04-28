@@ -297,7 +297,14 @@ def _build_virtual_group_inner(
             # resulting store; it's written as real zarr chunks. Cost is
             # extra storage proportional to the variable's raw size. Other
             # variables in the same group remain virtual.
-            if "inconsistent chunk shapes" not in str(exc):
+            # Two error wordings for the same ZEP003 family:
+            #  - "inconsistent chunk shapes" — Ai2 day (HDF5 contiguous, irregular
+            #    file lengths concat into ragged chunks)
+            #  - "partial chunks ... not evenly divisible" — Google day
+            #    (HDF5 chunked time=100, file lengths like 457 not divisible by 100)
+            # Both are recoverable via the dask-load+rechunk retry below.
+            zep003_markers = ("inconsistent chunk shapes", "partial chunks")
+            if not any(m in str(exc) for m in zep003_markers):
                 logger.warning(
                     "dropping variable %s — concat failed: %s: %s",
                     var_id, type(exc).__name__, exc,
