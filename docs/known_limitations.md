@@ -70,6 +70,18 @@ uniform chunks), the retry path stops triggering on the next `--resume`
 run; affected groups go back to fully-virtual references and the
 kerchunk JSON leaf reappears for them. No code change needed.
 
+## Cross-variable dim-size heterogeneity → minority variables dropped
+
+Within one CMIP6-style group `(provider, source_id, experiment, member, table, grid, version)` some providers ship variables with conflicting dim sizes:
+
+- **DLESyM Amon/day**: `pr` covers a shorter time range than the other variables (one fewer source file). After per-variable concat: `pr` time=555 vs others time=1050.
+- **UMD-PARETO Amon**: `zg` is published at a single pressure level (500 hPa, plev=1) while `hus`/`ta`/`ua`/`va` are 7-level (plev=7).
+- **ArchesWeather Gen-V2 day**: `vas` has a different time extent than the rest of the group.
+
+`xr.merge` cannot reconcile same-named dim with disagreeing sizes (`join="override"` only tolerates float-precision drift in coord *values*; size mismatches raise `AlignmentError`). To preserve "one icechunk store per CMIP6 group" semantics, `build.build_virtual_group` runs a conflict resolver before the merge: for each conflicting dim, it picks the size held by the most variables (tiebreak: larger size — preserves more data) and drops the minority. Dropped variable names are recorded in the `aimip_dropped_variables` global attr.
+
+Net effect on the affected groups: DLESyM drops `pr` and `ta`, UMD-PARETO Amon drops `zg`, ArchesWeather Gen-V2 day drops `vas`. The dropped data still exists as raw NetCDF on the mirror — only the unified store excludes it. A future improvement would be to publish dropped variables as a sibling store, but the current catalog does not.
+
 ## No cross-grid concatenation
 
 Heterogeneous grids inside one model (e.g. NVIDIA cBottle's unstructured `i` axis vs. Ai2's regular `(lat, lon)` vs. DLESyM's healpix-like `face/height/width`) are kept in separate stores. There is no global "all data on one common grid" view; the store granularity ends at `grid_label`.

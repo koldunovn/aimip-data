@@ -16,6 +16,7 @@ import xarray as xr
 
 from aimip_catalog.build import (
     S3_URL_PREFIX,
+    _resolve_dim_conflicts,
     build_virtual_group,
     coords_to_load,
     dump_kerchunk_sidecar,
@@ -63,6 +64,58 @@ def test_coords_to_load_handles_scalar_vars(tmp_path: Path) -> None:
     nc_path = tmp_path / "synth.nc"
     ds.to_netcdf(nc_path, engine="h5netcdf")
     assert coords_to_load(nc_path, "pr") == ["crs", "time"]
+
+
+def _ds(varname: str, sizes: dict[str, int]) -> xr.Dataset:
+    """Build a tiny xr.Dataset with ``varname`` and the given dim sizes."""
+    shape = tuple(sizes.values())
+    return xr.Dataset({varname: (tuple(sizes), np.zeros(shape))})
+
+
+def test_resolve_dim_conflicts_no_conflict_passthrough() -> None:
+    a, b = _ds("ta", {"time": 10, "plev": 7}), _ds("tas", {"time": 10})
+    dropped: list[str] = []
+    out_ds, out_names = _resolve_dim_conflicts([a, b], ["ta", "tas"], dropped)
+    assert out_names == ["ta", "tas"]
+    assert dropped == []
+    assert len(out_ds) == 2
+
+
+def test_resolve_dim_conflicts_dlesym_time_partial_coverage() -> None:
+    """pr has shorter time than ta/tas/zg → drop pr; ta plev=1 vs zg plev=3 → drop ta (max wins)."""
+    pr = _ds("pr", {"time": 555, "face": 12, "height": 64, "width": 64})
+    ta = _ds("ta", {"time": 1050, "plev": 1, "face": 12, "height": 64, "width": 64})
+    tas = _ds("tas", {"time": 1050, "face": 12, "height": 64, "width": 64})
+    zg = _ds("zg", {"time": 1050, "plev": 3, "face": 12, "height": 64, "width": 64})
+    dropped: list[str] = []
+    _, kept_names = _resolve_dim_conflicts([pr, ta, tas, zg], ["pr", "ta", "tas", "zg"], dropped)
+    assert sorted(kept_names) == ["tas", "zg"]
+    assert sorted(dropped) == ["pr", "ta"]
+
+
+def test_resolve_dim_conflicts_umd_pareto_plev_minority() -> None:
+    """4 vars at plev=7 + 1 var at plev=1 + 7 surface (no plev) → drop the plev=1 var only."""
+    multilevel = [_ds(n, {"time": 555, "plev": 7, "lat": 180, "lon": 360}) for n in ("hus", "ta", "ua", "va")]
+    zg = _ds("zg", {"time": 555, "plev": 1, "lat": 180, "lon": 360})
+    surface = [_ds(n, {"time": 555, "lat": 180, "lon": 360}) for n in ("huss", "pr", "ps", "tas", "ts", "uas", "vas")]
+    var_ds = multilevel + [zg] + surface
+    var_names = ["hus", "ta", "ua", "va", "zg", "huss", "pr", "ps", "tas", "ts", "uas", "vas"]
+    dropped: list[str] = []
+    _, kept_names = _resolve_dim_conflicts(var_ds, var_names, dropped)
+    assert dropped == ["zg"]
+    assert "zg" not in kept_names
+    assert len(kept_names) == 11
+
+
+def test_resolve_dim_conflicts_safety_keeps_first_when_all_would_drop() -> None:
+    """Mutually-incompatible signatures (each var wins one dim): keep the first."""
+    # time: max=200 → drop a; plev: max=10 → drop b. Without safety, both gone.
+    a = _ds("a", {"time": 100, "plev": 10})
+    b = _ds("b", {"time": 200, "plev": 5})
+    dropped: list[str] = []
+    _, kept_names = _resolve_dim_conflicts([a, b], ["a", "b"], dropped)
+    assert kept_names == ["a"]  # safety: first var preserved
+    assert dropped == ["b"]
 
 
 # ---------------------------------------------------------------------------

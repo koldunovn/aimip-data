@@ -262,6 +262,73 @@ def build_virtual_group(files: Iterable[Facets]) -> tuple[xr.Dataset, list[str],
         return _build_virtual_group_inner(by_var, var_datasets, dropped, loaded)
 
 
+def _resolve_dim_conflicts(
+    var_datasets: list[xr.Dataset],
+    var_names: list[str],
+    dropped: list[str],
+) -> tuple[list[xr.Dataset], list[str]]:
+    """Drop variables whose shared-dim sizes don't match the group majority.
+
+    xr.merge cannot reconcile datasets where the same-named dim has
+    different sizes — even with join="override" (which only tolerates
+    coord-value drift, not size mismatches). Two AIMIP cases hit this:
+
+    - DLESyM Amon r1 aimip: ``pr`` covers 555 timesteps, other vars
+      cover 1050 (one missing file).
+    - UMD-PARETO Amon: ``zg`` is at a single plev (500 hPa, plev=1),
+      while ``hus``/``ta``/``ua``/``va`` are 7-level (plev=7).
+
+    For each conflicting dim, pick the size held by the most variables
+    (tiebreak: larger size, preserves more data) and drop variables
+    whose size doesn't match. Variables that don't have the dim are
+    untouched (e.g. surface vars with no plev are kept regardless).
+
+    Names of dropped variables are appended to ``dropped`` and surface
+    in the ``aimip_dropped_variables`` provenance attr.
+    """
+    if len(var_datasets) <= 1:
+        return var_datasets, var_names
+
+    from collections import Counter
+
+    # dim_name -> {var_idx: size}; vars without the dim are absent.
+    dim_sizes: dict[str, dict[int, int]] = {}
+    for i, ds in enumerate(var_datasets):
+        for dn, sz in ds.sizes.items():
+            dim_sizes.setdefault(dn, {})[i] = sz
+
+    drop_idx: set[int] = set()
+    for dim_name, idx_to_size in dim_sizes.items():
+        if len(set(idx_to_size.values())) <= 1:
+            continue
+        counts = Counter(idx_to_size.values())
+        max_count = max(counts.values())
+        tied_sizes = [s for s, c in counts.items() if c == max_count]
+        chosen = max(tied_sizes)
+        for idx, sz in idx_to_size.items():
+            if sz != chosen and idx not in drop_idx:
+                logger.warning(
+                    "dropping variable %s — dim %s size %d, group majority %d",
+                    var_names[idx], dim_name, sz, chosen,
+                )
+                drop_idx.add(idx)
+
+    # Safety: never drop everything — happens only with mutually
+    # incompatible signatures across 2-var groups; keep the first var so
+    # the merge still produces a Dataset.
+    if drop_idx and len(drop_idx) >= len(var_datasets):
+        drop_idx.discard(0)
+
+    if not drop_idx:
+        return var_datasets, var_names
+
+    for idx in sorted(drop_idx):
+        dropped.append(var_names[idx])
+    kept_datasets = [ds for i, ds in enumerate(var_datasets) if i not in drop_idx]
+    kept_names = [n for i, n in enumerate(var_names) if i not in drop_idx]
+    return kept_datasets, kept_names
+
+
 def _build_virtual_group_inner(
     by_var: dict[str, list[Facets]],
     var_datasets: list[xr.Dataset],
@@ -270,6 +337,7 @@ def _build_virtual_group_inner(
 ) -> tuple[xr.Dataset, list[str], list[str]]:
     """Inner loop of build_virtual_group; runs under single-threaded dask."""
     registry = _make_registry()
+    var_names: list[str] = []  # parallel to var_datasets, for conflict resolver
 
     for var_id in sorted(by_var):
         var_files = sorted(
@@ -285,6 +353,7 @@ def _build_virtual_group_inner(
 
         if len(per_file) == 1:
             var_datasets.append(per_file[0])
+            var_names.append(var_id)
             continue
 
         try:
@@ -343,6 +412,7 @@ def _build_virtual_group_inner(
                 dropped.append(var_id)
                 continue
         var_datasets.append(var_ds)
+        var_names.append(var_id)
         # Free per-iteration intermediates explicitly. Without this, every
         # var_ds + per_file references stay alive until end of loop, which
         # spikes RAM on ZEP003-affected groups (the dask-load retry path
@@ -354,6 +424,13 @@ def _build_virtual_group_inner(
 
     if not var_datasets:
         raise ValueError("all variables in group dropped — no readable files")
+
+    # Resolve cross-variable dim-size conflicts (DLESyM partial coverage,
+    # UMD-PARETO single-level zg). Must run before merge: xr.merge with
+    # join="override" tolerates coord-value drift but not size mismatches.
+    var_datasets, var_names = _resolve_dim_conflicts(
+        var_datasets, var_names, dropped,
+    )
 
     # join="override" (not "exact"): take the first variable's coords as
     # authoritative. Some providers have tiny float-precision drift in plev or
