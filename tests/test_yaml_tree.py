@@ -121,7 +121,7 @@ def test_emit_tree_leaf_has_two_sources_per_grid(tmp_path: Path) -> None:
     fo = sources["gn"]["args"]["backend_kwargs"]["storage_options"]["fo"]
     assert fo.endswith("/Ai2/ACE2-1-ERA5/aimip/r1i1p1f1/Amon/gn.json")
     # gn_icechunk (alternate) uses our custom driver
-    assert sources["gn_icechunk"]["driver"] == "aimip_catalog.intake_icechunk.IcechunkSource"
+    assert sources["gn_icechunk"]["driver"] == "aimip_intake_icechunk.IcechunkSource"
     assert sources["gn_icechunk"]["args"]["urlpath"].endswith(
         "/Ai2/ACE2-1-ERA5/aimip/r1i1p1f1/Amon/gn"
     )

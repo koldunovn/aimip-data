@@ -46,7 +46,7 @@ DKRZ_ENDPOINT = "https://s3.eu-dkrz-1.dkrz.cloud"
 CATALOG_DIR_TEMPLATE = "{{ CATALOG_DIR }}"
 INTERMEDIATE_DRIVER = "intake.catalog.local.YAMLFileCatalog"
 KERCHUNK_LEAF_DRIVER = "intake_xarray.xzarr.ZarrSource"
-ICECHUNK_LEAF_DRIVER = "aimip_catalog.intake_icechunk.IcechunkSource"
+ICECHUNK_LEAF_DRIVER = "aimip_intake_icechunk.IcechunkSource"
 
 # Levels of the AIMIP hierarchy below the activity (CMIP6/AIMIP root).
 # Each entry is the StoreKey field that names the level.
