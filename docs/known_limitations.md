@@ -140,7 +140,9 @@ The brainstorm and initial plan called for kerchunk **parquet** — smaller (5×
 1. **Write side:** `vds.vz.to_kerchunk(format="parquet")` defaults to fastparquet, which raises `ValueError: Unable to avoid copy while creating an array as requested.` on NumPy 2.x. Workaround: drive `LazyReferenceMapper.create(engine="pyarrow")` directly.
 2. **Read side:** even after the pyarrow workaround, reads fail. `engine="kerchunk"` raises `TypeError: argument of type 'numpy.float64' is not iterable`. The `reference://` URL pattern hits async/sync mismatches between local-file (sync) and s3-chunk (async) filesystems. Forcing `asynchronous=True` everywhere gets past `open` but value fetches still raise `TypeError: object of type 'numpy.float64' has no len()`.
 
-Kerchunk JSON works end-to-end with the same async-flag-everywhere pattern. ~3 MiB per store × 239 stores ≈ ~760 MiB of metadata for the AI catalog — manageable. If a future kerchunk/fastparquet release fixes the parquet path, switching is one helper-function change in `aimip_catalog.build`.
+Kerchunk JSON works end-to-end with a **target-sync, remote-async** combination: `target_options` (the JSON sidecar read) is plain `{anon, endpoint_url}`; `remote_options` (the chunk fetches) gets `asynchronous=True`; the top-level `storage_options` does NOT set `asynchronous`. Setting `asynchronous=True` on the target or at the top level works in Jupyter but raises `RuntimeError: Loop is not running` from a plain Python script — which is what end users actually run.
+
+~3 MiB per store × 239 stores ≈ ~760 MiB of metadata for the AI catalog — manageable. If a future kerchunk/fastparquet release fixes the parquet path, switching is one helper-function change in `aimip_catalog.build`.
 
 The build env keeps `fastparquet` installed in case anyone wants to revisit; harmless when unused.
 

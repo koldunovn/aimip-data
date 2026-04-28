@@ -73,10 +73,15 @@ def _parse_store_root(store_root: str) -> tuple[str, str, dict[str, Any]]:
     Patterns:
 
     * ``file:///abs/path`` → ``/abs/path``, ``target_protocol="file"``,
-      ``target_options={asynchronous: True}``
+      ``target_options={asynchronous: True}`` (force async to match the
+      async remote s3 filesystem; otherwise reference-fs rejects the mix)
     * ``s3://bucket/prefix`` → ``s3://bucket/prefix``,
       ``target_protocol="s3"``, ``target_options={anon: True,
-      endpoint_url: DKRZ_ENDPOINT, asynchronous: True}``
+      endpoint_url: DKRZ_ENDPOINT}`` — sync s3 for the JSON sidecar read.
+      Setting ``asynchronous=True`` here too breaks reads from any context
+      without a pre-running event loop (plain ``python script.py`` raises
+      ``RuntimeError: Loop is not running``). Mode that works under both
+      Jupyter and plain Python: target sync + remote async.
     * bare absolute path → treated as ``file://``
     """
     s = store_root.rstrip("/")
@@ -86,7 +91,6 @@ def _parse_store_root(store_root: str) -> tuple[str, str, dict[str, Any]]:
         return s, "s3", {
             "anon": True,
             "endpoint_url": DKRZ_ENDPOINT,
-            "asynchronous": True,
         }
     return s, "file", {"asynchronous": True}
 
@@ -155,7 +159,6 @@ def _kerchunk_leaf_entry(
                         "endpoint_url": DKRZ_ENDPOINT,
                         "asynchronous": True,
                     },
-                    "asynchronous": True,
                 },
                 "consolidated": False,
             },

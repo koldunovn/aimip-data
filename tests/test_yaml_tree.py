@@ -194,7 +194,14 @@ def test_emit_tree_s3_store_root(tmp_path: Path) -> None:
     assert so["target_protocol"] == "s3"
     assert so["target_options"]["anon"] is True
     assert so["target_options"]["endpoint_url"] == "https://s3.eu-dkrz-1.dkrz.cloud"
-    assert so["target_options"]["asynchronous"] is True
+    # target_options must NOT set asynchronous=True for s3-target: that pattern
+    # raises "Loop is not running" from a plain Python script. Sync target +
+    # async remote is the working combination.
+    assert "asynchronous" not in so["target_options"]
+    assert so["remote_options"]["asynchronous"] is True
+    # No top-level asynchronous either — it would propagate to the
+    # reference-fs's own loop and re-trigger the issue.
+    assert "asynchronous" not in so
     # icechunk leaf urlpath also picks up s3:// prefix
     assert leaf["sources"]["gn_icechunk"]["args"]["urlpath"] == (
         "s3://ai-mip/catalog/Ai2/ACE2-1-ERA5/aimip/r1i1p1f1/Amon/gn"

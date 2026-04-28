@@ -506,11 +506,13 @@ def persist_to_kerchunk_json(vds: xr.Dataset, dest: Path | str) -> Path:
         ds = xr.open_dataset(
             "reference://", engine="zarr",
             backend_kwargs={"storage_options": {
-                "fo": "<json path>", "target_protocol": "file",
+                "fo": "s3://ai-mip/catalog/<store_key>.json",
+                "target_protocol": "s3",
+                "target_options": {"anon": True, "endpoint_url": "https://s3.eu-dkrz-1.dkrz.cloud"},
                 "remote_protocol": "s3",
                 "remote_options": {"anon": True, "endpoint_url": "https://s3.eu-dkrz-1.dkrz.cloud",
-                                   "asynchronous": True},
-                "asynchronous": True}, "consolidated": False})
+                                   "asynchronous": True}},
+                "consolidated": False})
 
     No ``aimip_catalog`` install required — that's the point of the JSON
     leaf in the catalog YAML tree.
