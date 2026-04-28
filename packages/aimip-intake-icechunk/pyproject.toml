@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "aimip-intake-icechunk"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "Classic-Intake driver for icechunk virtual stores; AIMIP-friendly defaults but reusable."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -29,8 +29,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/koldunovn/aimip-data"
-Issues = "https://github.com/koldunovn/aimip-data/issues"
+Homepage = "https://github.com/koldunovn/aimip-intake-icechunk"
+Issues = "https://github.com/koldunovn/aimip-intake-icechunk/issues"
+Source = "https://github.com/koldunovn/aimip-intake-icechunk"
 
 [project.optional-dependencies]
 test = ["pytest"]
