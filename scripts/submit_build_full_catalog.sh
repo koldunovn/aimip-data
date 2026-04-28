@@ -3,11 +3,17 @@
 # submit_build_full_catalog.sh — submit build_full_catalog.sh to SLURM
 #
 # Wraps the per-institution build loop in a SLURM job. The build is
-# single-process serial. With Phase 2C's load+rechunk retry,
+# single-process serial. With Phase 2C's dask-backed load+rechunk retry,
 # ZEP003-affected groups (Ai2 day, Google day, ArchesWeather Gen-V2
 # aimip-era5-p2k day — ~53 groups) take ~1–2 min each instead of failing,
-# so total cold walltime is ~3 hours. We use the shared partition with a
-# small CPU + memory ask rather than an exclusive node.
+# so total cold walltime is ~3 hours.
+#
+# Memory: an earlier shared-partition run with 16 GB OOM'd because the
+# retry path's eager loadable_variables materialised whole 4D variables
+# into RAM. After the dask-backed rewrite + skipping the kerchunk JSON
+# sidecar for ZEP003 groups, peak RSS for Ai2 day drops to ~2 GB. Still
+# we now run on compute exclusive (256 GB / 128 cores) for safety
+# margin and to let dask use multiple workers if needed.
 # Resubmits are safe: build_full_catalog.sh passes --resume by default.
 #
 # Usage:
@@ -18,10 +24,8 @@
 #   bash submit_build_full_catalog.sh -- --institutions Ai2,DLESyM
 #
 # Env overrides:
-#   PARTITION       SLURM partition (default: shared)
+#   PARTITION       SLURM partition (default: compute, exclusive)
 #   TIME_LIMIT      walltime (default: 04:00:00; ~3 h cold run + buffer)
-#   CPUS_PER_TASK   logical CPUs (default: 4 — dask workers + h5py threads)
-#   MEM             memory request (default: 16G)
 #   ACCOUNT         SLURM account (default: ab0995)
 #   CONDA_ENV       env to activate (default: aimip-virt)
 #   CONDA_BASE      mambaforge root (default: /work/ab0995/a270088/mambaforge)
@@ -31,10 +35,8 @@
 set -euo pipefail
 
 # --- Config -----------------------------------------------------------------
-PARTITION="${PARTITION:-shared}"
+PARTITION="${PARTITION:-compute}"
 TIME_LIMIT="${TIME_LIMIT:-04:00:00}"
-CPUS_PER_TASK="${CPUS_PER_TASK:-4}"
-MEM="${MEM:-16G}"
 ACCOUNT="${ACCOUNT:-ab0995}"
 CONDA_ENV="${CONDA_ENV:-aimip-virt}"
 CONDA_BASE="${CONDA_BASE:-/work/ab0995/a270088/mambaforge}"
@@ -74,9 +76,8 @@ SLURM_OPTS=(
     --partition="$PARTITION"
     --account="$ACCOUNT"
     --nodes=1
-    --ntasks=1
-    --cpus-per-task="$CPUS_PER_TASK"
-    --mem="$MEM"
+    --ntasks-per-node=128
+    --exclusive
     --time="$TIME_LIMIT"
     --mail-type=FAIL
     --job-name="$JOB_NAME"
@@ -113,8 +114,7 @@ echo "=============================="
 if $DRY_RUN; then
     echo "DRY RUN — no job submitted"
 fi
-echo "Partition:      $PARTITION"
-echo "CPUs / Mem:     $CPUS_PER_TASK / $MEM"
+echo "Partition:      $PARTITION (exclusive, 128 cores, ~256 GB)"
 echo "Time limit:     $TIME_LIMIT"
 echo "Conda env:      $CONDA_ENV"
 echo "Build script:   $BUILD_SCRIPT"

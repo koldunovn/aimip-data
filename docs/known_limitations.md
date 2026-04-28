@@ -45,22 +45,30 @@ records anything that failed both the virtual and load+rechunk attempts.
 **Cost.** The promoted variables are no longer zero-copy:
 
 - icechunk store grows by roughly the raw size of the loaded variables
-  (zstd-compressed). Measured on Ai2 `day / r1i1p1f1 / gn`: 9.2 GB store
-  vs 8.3 GB raw, **1.11x**.
-- The kerchunk JSON sidecar for fully-loaded groups is **larger than the
-  raw data** (1.3-1.4x) because it base64-encodes the inlined values.
-  Recommend the `<grid>_icechunk` leaf for ZEP003-affected groups; the
-  `<grid>` (kerchunk JSON) leaf still works but reads are slower and the
-  catalog metadata is heavy.
+  (zstd-compressed). Measured on Ai2 `day / r1i1p1f1 / gn`: 7.2 GB store
+  vs 8.3 GB raw — actually smaller because zstd compresses better than
+  HDF5's default. Build time ~55 s for 11 variables x 2 files.
+- **The kerchunk JSON sidecar is skipped entirely** for any group where
+  even one variable was loaded. Reason: `to_kerchunk(format="json")`
+  base64-inlines the loaded data and forces in-memory materialisation
+  (~32 GB RSS spike on Ai2 day). Output would be ~11 GB, ~1.4x raw,
+  and produces no meaningful "stock-tools" benefit since the data is
+  no longer virtual anyway. Consumers of ZEP003-affected groups need
+  the icechunk leaf (`<grid>_icechunk`), which means
+  `pip install aimip-intake-icechunk`.
+- `emit_tree` checks `<group>.json` file existence and skips the
+  kerchunk leaf in the YAML for groups that don't have one. Catalog
+  navigation: ZEP003-affected groups expose only `<grid>_icechunk`,
+  not `<grid>`.
 
-Across the affected ~52 groups, the icechunk-side cost is roughly
-50-100 GB of duplicated data. Build time per affected group: 1-2
-minutes.
+Across the affected ~53 groups, icechunk-side cost is roughly
+50-100 GB of (newly-zstd-compressed) data. Build time per affected
+group: ~1 minute.
 
 **When ZEP003 lands** (or affected providers republish with proper
 uniform chunks), the retry path stops triggering on the next `--resume`
-run; affected groups go back to fully-virtual references and shed the
-duplicated bytes. No code change needed.
+run; affected groups go back to fully-virtual references and the
+kerchunk JSON leaf reappears for them. No code change needed.
 
 ## No cross-grid concatenation
 

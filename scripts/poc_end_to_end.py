@@ -94,7 +94,14 @@ def run_poc(root: Path) -> PocResult:
     print(f"      json:     {paths['json']}")
 
     print(f"[3/5] emit_tree(...)  store_root=file://{store_root}")
-    counts = emit_tree({POC_KEY: poc_files}, catalog_root, store_root=f"file://{store_root}")
+    # POC layout intentionally splits store and catalog roots; pass
+    # json_check_root so emit_tree finds the JSON sidecars at the actual
+    # build location (production has these co-located so the default works).
+    counts = emit_tree(
+        {POC_KEY: poc_files}, catalog_root,
+        store_root=f"file://{store_root}",
+        json_check_root=store_root,
+    )
     print(f"      wrote {counts['intermediate']} intermediate + {counts['leaf']} leaf YAMLs")
 
     print(f"[4/5] intake.open_catalog → cat[AIMIP][NVIDIA]...[gn] / [gn_icechunk]")

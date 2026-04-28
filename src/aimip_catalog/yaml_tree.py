@@ -217,6 +217,8 @@ def emit_tree(
     groups: dict[StoreKey, list[Facets]],
     catalog_root: Path | str,
     store_root: str,
+    *,
+    json_check_root: Path | str | None = None,
 ) -> dict[str, int]:
     """Emit the AIMIP YAML catalog tree under ``catalog_root``.
 
@@ -232,6 +234,13 @@ def emit_tree(
         URL prefix where the icechunk repos and ``.json`` sidecars
         actually live (the ``urlpath`` field of leaf entries). Either a
         ``file://`` URL or ``s3://...`` URL.
+    json_check_root:
+        Local directory to inspect for ``<group>.json`` sidecars when
+        deciding whether to emit the kerchunk leaf. Defaults to
+        ``catalog_root`` (production assumption: catalog and stores are
+        co-located locally before any S3 sync). Tests or setups that
+        split the catalog and store dirs should pass the actual store
+        directory here.
 
     Returns
     -------
@@ -244,6 +253,7 @@ def emit_tree(
     just call again.
     """
     catalog_root = Path(catalog_root)
+    json_check_root_path = Path(json_check_root) if json_check_root is not None else catalog_root
     fo_prefix, target_protocol, target_options = _parse_store_root(store_root)
 
     # Bucket groups by their full hierarchy path under CMIP6/AIMIP/.
@@ -252,7 +262,7 @@ def emit_tree(
     for key, files in groups.items():
         by_table[_hierarchy_path(key)][key.grid_label] = (key, files)
 
-    counts = {"intermediate": 0, "leaf": 0}
+    counts = {"intermediate": 0, "leaf": 0, "kerchunk_skipped": 0}
 
     # 1. Leaf YAMLs (one per (institution, source, experiment, variant, table))
     for path, grids in by_table.items():
@@ -261,9 +271,19 @@ def emit_tree(
         for grid_label in sorted(grids):
             key, files = grids[grid_label]
             metadata = _leaf_metadata(key, files)
-            sources[grid_label] = _kerchunk_leaf_entry(
-                key, metadata, fo_prefix, target_protocol, target_options
-            )
+            # Only emit the kerchunk JSON leaf if the .json sidecar actually
+            # exists locally. Phase 2C build_one_store skips JSON emission
+            # for ZEP003-affected groups (where any variable was eagerly
+            # loaded) — those groups have only the icechunk leaf, and
+            # consumers need aimip-intake-icechunk to read them.
+            json_path = json_check_root_path / key.as_path()
+            json_path = json_path.with_suffix(".json")
+            if json_path.exists():
+                sources[grid_label] = _kerchunk_leaf_entry(
+                    key, metadata, fo_prefix, target_protocol, target_options
+                )
+            else:
+                counts["kerchunk_skipped"] += 1
             sources[f"{grid_label}_icechunk"] = _icechunk_leaf_entry(
                 key, metadata, store_root.rstrip("/")
             )

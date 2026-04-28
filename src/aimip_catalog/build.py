@@ -22,13 +22,16 @@ build start if AWS credentials are present in the environment.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
+import gc
 import logging
 import os
 import warnings
 from collections.abc import Iterable
 from pathlib import Path
 
+import dask
 import icechunk
 import virtualizarr as _vz_module
 import xarray as xr
@@ -130,15 +133,52 @@ def _open_per_file_virtual(
     var_files: list[Facets],
     var_id: str,
     registry: ObjectStoreRegistry,
-    *,
-    extra_loadable: tuple[str, ...] = (),
 ) -> list[xr.Dataset]:
-    """Open every file in ``var_files`` as a virtual dataset.
+    """Open every file in ``var_files`` as a virtual dataset (data var stays virtual)."""
+    out: list[xr.Dataset] = []
+    for f in var_files:
+        url = to_s3_url(f.raw_path)
+        try:
+            loadable = coords_to_load(f.raw_path, var_id)
+        except Exception as exc:
+            logger.warning("coords_to_load failed for %s: %s", url, exc)
+            continue
+        try:
+            vds = open_virtual_dataset(
+                url=url, registry=registry, parser=_PARSER, loadable_variables=loadable,
+            )
+            out.append(vds)
+        except Exception as exc:
+            logger.warning("open_virtual_dataset failed for %s: %s", url, exc)
+    return out
 
-    ``extra_loadable`` adds variable names to the per-file
-    ``loadable_variables`` list (use ``(var_id,)`` to load the data
-    variable into memory, which is the Phase 2C escape hatch for
-    inconsistent-chunk-shape concat failures — see the FAQ pattern).
+
+# Chunk size (along time) for the dask-backed retry. Picked to keep peak
+# per-chunk memory under ~250 MB for the largest 4D AIMIP variables
+# (model_layer=8 × 100 × lat=181 × lon=360 × float32 ≈ 209 MB). After
+# concat across files, an explicit rechunk produces a uniform layout that
+# zarr accepts.
+_RETRY_TIME_CHUNK = 100
+
+
+def _open_per_file_with_dask_data(
+    var_files: list[Facets],
+    var_id: str,
+    registry: ObjectStoreRegistry,
+) -> list[xr.Dataset]:
+    """ZEP003 escape hatch — open each file's coords virtually, but load the
+    data variable as **dask-backed** (lazy) via ``xr.open_dataset``.
+
+    Stream-friendly alternative to ``loadable_variables=[var_id]`` (which
+    materialises the whole array into a ``MemoryCachedArray`` — eager numpy
+    in RAM). With this, the data variable is a dask array; ``to_icechunk``
+    streams chunks instead of holding the entire variable in memory. Peak
+    memory is bounded by the dask chunk size, not the variable's full size.
+
+    Chunking strategy: only ``time`` is chunked (size :data:`_RETRY_TIME_CHUNK`);
+    every other dimension is one chunk. Caller still has to ``rechunk`` after
+    ``xr.concat`` to make the per-file chunks uniform across the concat seam
+    — that's done in :func:`build_virtual_group`.
     """
     out: list[xr.Dataset] = []
     for f in var_files:
@@ -148,15 +188,27 @@ def _open_per_file_virtual(
         except Exception as exc:
             logger.warning("coords_to_load failed for %s: %s", url, exc)
             continue
-        if extra_loadable:
-            loadable = sorted(set(loadable) | set(extra_loadable))
         try:
             vds = open_virtual_dataset(
                 url=url, registry=registry, parser=_PARSER, loadable_variables=loadable,
             )
-            out.append(vds)
         except Exception as exc:
             logger.warning("open_virtual_dataset failed for %s: %s", url, exc)
+            continue
+        try:
+            # Open the same source file via xarray with explicit dask chunks
+            # only along time; other dims stay as one chunk so we don't
+            # produce ragged multi-dim chunks (which zarr rejects).
+            ds_dask = xr.open_dataset(
+                f.raw_path,
+                engine="h5netcdf",
+                chunks={"time": _RETRY_TIME_CHUNK},
+            )
+            vds[var_id] = ds_dask[var_id]
+        except Exception as exc:
+            logger.warning("dask-load of %s from %s failed: %s", var_id, f.raw_path, exc)
+            continue
+        out.append(vds)
     return out
 
 
@@ -199,6 +251,26 @@ def build_virtual_group(files: Iterable[Facets]) -> tuple[xr.Dataset, list[str],
     dropped: list[str] = []
     loaded: list[str] = []
 
+    # Single-threaded dask scheduler scoped to this group's build:
+    # keeps peak memory bounded by ~one chunk at a time. Multi-threaded
+    # dask + the load+rechunk retry path easily peaks at >30 GiB on
+    # ZEP003-affected groups (verified on Ai2 day). Build is serial across
+    # groups anyway; no parallelism wins here.
+    _dask_scope = dask.config.set(scheduler="single-threaded")
+    with contextlib.ExitStack() as _stack:
+        _stack.enter_context(_dask_scope)
+        return _build_virtual_group_inner(by_var, var_datasets, dropped, loaded)
+
+
+def _build_virtual_group_inner(
+    by_var: dict[str, list[Facets]],
+    var_datasets: list[xr.Dataset],
+    dropped: list[str],
+    loaded: list[str],
+) -> tuple[xr.Dataset, list[str], list[str]]:
+    """Inner loop of build_virtual_group; runs under single-threaded dask."""
+    registry = _make_registry()
+
     for var_id in sorted(by_var):
         var_files = sorted(
             by_var[var_id],
@@ -237,16 +309,25 @@ def build_virtual_group(files: Iterable[Facets]) -> tuple[xr.Dataset, list[str],
                 var_id,
             )
             try:
-                per_file_loaded = _open_per_file_virtual(
-                    var_files, var_id, registry, extra_loadable=(var_id,),
+                per_file_loaded = _open_per_file_with_dask_data(
+                    var_files, var_id, registry,
                 )
                 if not per_file_loaded:
-                    raise RuntimeError("no per-file datasets after eager-load retry")
+                    raise RuntimeError("no per-file datasets after dask-load retry")
                 var_ds = xr.concat(
                     per_file_loaded, dim="time", coords="minimal", compat="override",
                 )
+                # After concat across files of unequal time-extent, the dask
+                # graph has irregular per-file chunks along time. Rechunk to
+                # uniform sizes so zarr accepts it; only the data variable
+                # needs this — coord/bounds variables (small, eager) are
+                # already uniform.
+                var_ds[var_id] = var_ds[var_id].chunk({"time": _RETRY_TIME_CHUNK})
                 loaded.append(var_id)
-                logger.info("variable %s: load+rechunk concat succeeded", var_id)
+                logger.info(
+                    "variable %s: dask-load+rechunk concat succeeded (time-chunk=%d)",
+                    var_id, _RETRY_TIME_CHUNK,
+                )
             except Exception as retry_exc:
                 logger.warning(
                     "dropping variable %s — eager-load retry also failed: %s: %s",
@@ -255,11 +336,24 @@ def build_virtual_group(files: Iterable[Facets]) -> tuple[xr.Dataset, list[str],
                 dropped.append(var_id)
                 continue
         var_datasets.append(var_ds)
+        # Free per-iteration intermediates explicitly. Without this, every
+        # var_ds + per_file references stay alive until end of loop, which
+        # spikes RAM on ZEP003-affected groups (the dask-load retry path
+        # holds dataset graphs referencing recently-opened files).
+        del per_file
+        with contextlib.suppress(NameError):
+            del per_file_loaded  # type: ignore[name-defined]
+        gc.collect()
 
     if not var_datasets:
         raise ValueError("all variables in group dropped — no readable files")
 
-    merged = xr.merge(var_datasets, compat="override", join="exact")
+    # join="override" (not "exact"): take the first variable's coords as
+    # authoritative. Some providers have tiny float-precision drift in plev or
+    # time across variables within the same group (UMD-PARETO Amon r4/r5 plev,
+    # ArchesWeather Gen-V2 time-coord) that "exact" rejects. Within a single
+    # AIMIP group the coords are conceptually identical; "override" trusts that.
+    merged = xr.merge(var_datasets, compat="override", join="override")
 
     # Provenance — caller may add `aimip_store_key`.
     merged.attrs["aimip_build_timestamp"] = _dt.datetime.now(_dt.UTC).isoformat()
@@ -404,7 +498,22 @@ def build_one_store(
         persist_to_icechunk(vds, base, commit_msg=f"build: {store_key.as_path()}")
         out["icechunk"] = base
     if "json" in formats:
-        out["json"] = persist_to_kerchunk_json(vds, base.with_suffix(".json"))
+        # Skip kerchunk JSON for ZEP003-affected groups: when any variable
+        # had to be eagerly loaded (Phase 2C retry), virtualizarr's
+        # to_kerchunk(format="json") inlines the full data as base64 and
+        # forces materialisation in memory. Measured on Ai2 day:
+        # +~32 GiB peak RSS and +110 s wall vs icechunk-only, for a 11 GB
+        # JSON output that's ~1.4x the raw data size. The icechunk leaf
+        # still works for these groups (consumers need
+        # aimip-intake-icechunk for them; documented in known_limitations).
+        if loaded:
+            logger.info(
+                "store %s skipping kerchunk JSON sidecar — %d variable(s) "
+                "loaded eagerly (would force in-memory materialisation)",
+                store_key.as_path(), len(loaded),
+            )
+        else:
+            out["json"] = persist_to_kerchunk_json(vds, base.with_suffix(".json"))
 
     if dropped:
         logger.warning("store %s dropped variables: %s", store_key.as_path(), dropped)

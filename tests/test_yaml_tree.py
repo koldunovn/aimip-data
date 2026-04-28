@@ -41,6 +41,19 @@ def _facets(*, variable_id: str = "tas", **overrides) -> Facets:
     return Facets(**base)
 
 
+def _touch_json_sidecars(catalog_root: Path, groups: dict[StoreKey, list[Facets]]) -> None:
+    """Create empty ``<group>.json`` files so emit_tree emits the kerchunk leaf.
+
+    Real builds skip the JSON sidecar for ZEP003-affected groups (large + OOM
+    risk); emit_tree mirrors that by checking file existence. Tests with
+    synthetic groups create placeholder files so both leaves are emitted.
+    """
+    for key in groups:
+        p = catalog_root / key.as_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.with_suffix(".json").touch()
+
+
 def _make_synthetic_groups() -> dict[StoreKey, list[Facets]]:
     """Three leaves across two institutions, all in one experiment."""
     g: dict[StoreKey, list[Facets]] = {}
@@ -73,6 +86,7 @@ def _make_synthetic_groups() -> dict[StoreKey, list[Facets]]:
 
 def test_emit_tree_writes_expected_files(tmp_path: Path) -> None:
     groups = _make_synthetic_groups()
+    _touch_json_sidecars(tmp_path, groups)
     counts = emit_tree(groups, tmp_path, store_root="file:///fake/store_root")
     # 3 leaves (one per (institution, source, exp, variant, table) — the two
     # Ai2 groups share a leaf because they only differ by grid)
@@ -92,6 +106,7 @@ def test_emit_tree_writes_expected_files(tmp_path: Path) -> None:
 
 def test_emit_tree_leaf_has_two_sources_per_grid(tmp_path: Path) -> None:
     groups = _make_synthetic_groups()
+    _touch_json_sidecars(tmp_path, groups)
     emit_tree(groups, tmp_path, store_root="file:///fake/root")
     leaf = yaml.safe_load(
         (tmp_path / "CMIP6" / "AIMIP" / "Ai2" / "ACE2-1-ERA5" / "aimip"
@@ -114,6 +129,7 @@ def test_emit_tree_leaf_has_two_sources_per_grid(tmp_path: Path) -> None:
 
 def test_emit_tree_leaf_metadata_is_auto_derived(tmp_path: Path) -> None:
     groups = _make_synthetic_groups()
+    _touch_json_sidecars(tmp_path, groups)
     emit_tree(groups, tmp_path, store_root="file:///fake/root")
     leaf = yaml.safe_load(
         (tmp_path / "CMIP6" / "AIMIP" / "Ai2" / "ACE2-1-ERA5" / "aimip"
@@ -132,6 +148,7 @@ def test_emit_tree_leaf_metadata_is_auto_derived(tmp_path: Path) -> None:
 def test_intake_navigation_returns_expected_drivers(tmp_path: Path) -> None:
     """Loading the root YAML and navigating to a leaf returns correctly-typed sources."""
     groups = _make_synthetic_groups()
+    _touch_json_sidecars(tmp_path, groups)
     emit_tree(groups, tmp_path, store_root="file:///fake/store_root")
     cat = intake.open_catalog(str(tmp_path / "CMIP6" / "catalog.yaml"))
     # cat['CMIP6']['AIMIP']... — actually CMIP6 IS the root catalog
@@ -147,6 +164,7 @@ def test_intake_navigation_returns_expected_drivers(tmp_path: Path) -> None:
 def test_emit_tree_idempotent(tmp_path: Path) -> None:
     """Re-running emit_tree with same args overwrites cleanly, no diff."""
     groups = _make_synthetic_groups()
+    _touch_json_sidecars(tmp_path, groups)
     emit_tree(groups, tmp_path, store_root="file:///fake/root")
 
     # Snapshot every emitted file
@@ -165,6 +183,7 @@ def test_emit_tree_idempotent(tmp_path: Path) -> None:
 def test_emit_tree_s3_store_root(tmp_path: Path) -> None:
     """When store_root is s3://, target_protocol/options switch to s3 + DKRZ endpoint."""
     groups = _make_synthetic_groups()
+    _touch_json_sidecars(tmp_path, groups)
     emit_tree(groups, tmp_path, store_root="s3://ai-mip/catalog")
     leaf = yaml.safe_load(
         (tmp_path / "CMIP6" / "AIMIP" / "Ai2" / "ACE2-1-ERA5" / "aimip"
@@ -182,9 +201,36 @@ def test_emit_tree_s3_store_root(tmp_path: Path) -> None:
     )
 
 
+def test_emit_tree_skips_kerchunk_leaf_when_json_absent(tmp_path: Path) -> None:
+    """When a group's <name>.json sidecar doesn't exist (Phase 2C ZEP003 case),
+    emit_tree omits the kerchunk leaf and emits only the icechunk leaf."""
+    groups = _make_synthetic_groups()
+    # Touch JSON for the Google group only; Ai2 leaves get no JSON, so its
+    # leaf YAML should have only `<grid>_icechunk` entries.
+    google_groups = {k: v for k, v in groups.items() if k.institution_id == "Google"}
+    _touch_json_sidecars(tmp_path, google_groups)
+    counts = emit_tree(groups, tmp_path, store_root="file:///fake/root")
+    assert counts["kerchunk_skipped"] >= 2  # the two Ai2 grids
+
+    # Ai2 leaf: only icechunk leaves
+    ai2_leaf = yaml.safe_load(
+        (tmp_path / "CMIP6" / "AIMIP" / "Ai2" / "ACE2-1-ERA5" / "aimip"
+         / "r1i1p1f1" / "Amon" / "catalog.yaml").read_text()
+    )
+    assert set(ai2_leaf["sources"]) == {"gn_icechunk", "gr_icechunk"}
+
+    # Google leaf: both kerchunk + icechunk
+    google_leaf = yaml.safe_load(
+        (tmp_path / "CMIP6" / "AIMIP" / "Google" / "NeuralGCM" / "aimip"
+         / "r1i1p1f1" / "Amon" / "catalog.yaml").read_text()
+    )
+    assert set(google_leaf["sources"]) == {"gn", "gn_icechunk"}
+
+
 def test_emit_tree_intermediate_uses_template_dir(tmp_path: Path) -> None:
     """Intermediate YAMLs reference children via {{ CATALOG_DIR }} templates."""
     groups = _make_synthetic_groups()
+    _touch_json_sidecars(tmp_path, groups)
     emit_tree(groups, tmp_path, store_root="file:///fake/root")
     aimip_yaml = yaml.safe_load(
         (tmp_path / "CMIP6" / "AIMIP" / "catalog.yaml").read_text()
@@ -331,7 +377,11 @@ def test_emit_tree_end_to_end_with_real_poc_store(
     groups = {key: poc_files}
 
     catalog_root = tmp_path / "catalog"
-    emit_tree(groups, catalog_root, store_root=f"file://{store_root_local}")
+    emit_tree(
+        groups, catalog_root,
+        store_root=f"file://{store_root_local}",
+        json_check_root=store_root_local,
+    )
 
     cat = intake.open_catalog(str(catalog_root / "CMIP6" / "catalog.yaml"))
     leaf = cat["AIMIP"]["NVIDIA"]["cBottle-1-3"]["aimip"]["r1i1p4f1"]["Amon"]
