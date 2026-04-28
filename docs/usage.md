@@ -79,7 +79,7 @@ Entries are keyed `<frequency>_<variable_id>` with `_1`, `_2` suffixes when ERA5
 | Catalog leaf | Required deps |
 |---|---|
 | Default kerchunk JSON (`<grid>`) | `xarray`, `intake`, `intake-xarray`, `kerchunk` |
-| Alternate icechunk (`<grid>_icechunk`) | above + `icechunk` + `aimip_catalog` (or `aimip-intake-icechunk` after Phase 2 split) |
+| Alternate icechunk (`<grid>_icechunk`) | above + `icechunk` + [`aimip-intake-icechunk`](https://pypi.org/project/aimip-intake-icechunk/) |
 | Reference (`observations/...`) | `xarray`, `intake`, `intake-xarray`, `s3fs` (for s3:// access) |
 
 All anonymous; no AWS credentials needed.

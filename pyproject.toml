@@ -15,6 +15,11 @@ authors = [{ name = "AIMIP catalog contributors" }]
 # empty so `pip install -e .` does not try to resolve heavy scientific stacks from PyPI.
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/koldunovn/aimip-data"
+Repository = "https://github.com/koldunovn/aimip-data"
+Issues = "https://github.com/koldunovn/aimip-data/issues"
+
 [project.scripts]
 aimip-build = "aimip_catalog.cli:main"
 
